@@ -103,7 +103,7 @@ from evaluate import Evaluator, project as sr_project   # SurgRIPE's metric code
 
 
 # ─────────────────────────── CONFIG ───────────────────────────────────────────
-HAND_EYE_ROOT = "/home/aseshad4/hand_eye_collection_scripts/gt_dataset"
+HAND_EYE_ROOT = "/home/aseshad4/hand_eye_collection_scripts/gt_hand_eye_dataset"
 MODEL_ROOT    = "/home/aseshad4/TEST"                  # joint.stl + joint.npy
 EVAL_DIR      = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Eval_Results_DiffRender_HandEye")
 
@@ -160,6 +160,8 @@ JAW_SEED_HALF_WIDTH_MM  = 1.2
 STEREO_SCALE    = 2       # SGBM at half resolution
 MIN_DISP_PX     = 16.0    # full-res; farther than ~0.6 m is outside any endoscope's working range -> mismatch
 NEAR_RATIO      = 1.12    # "in front of the board" = disparity > this x the board plane's
+BEHIND_MARGIN   = 0.25    # board-plane RANSAC: a point with disparity < (1 - this) x the plane's is "behind" it ...
+BEHIND_PENALTY  = 2       # ... and costs this many inliers (the board is the background; nothing is behind it)
 NEAR_GROW_PX    = 20      # full-res; the box GrabCut mask must lie within the near region grown by this
 METAL_MAX_SAT   = 90
 METAL_MIN_VAL   = 90
@@ -227,7 +229,7 @@ args = parser.parse_args()
 ROOT    = args.hand_eye_root
 DATASET = os.path.basename(os.path.normpath(ROOT))
 OUT_DIR = args.out_dir or os.path.join(ROOT, OUT_SUBDIR)
-for sub in ("", "masks", "overlays"):
+for sub in ("", "masks", "overlays", "debug"):
     os.makedirs(os.path.join(OUT_DIR, sub), exist_ok=True)
 os.makedirs(args.eval_dir, exist_ok=True)
 
@@ -890,10 +892,12 @@ def tip_end(blob, touches_border):
     return ends[int(np.argmax(border_dist))]
 
 
-def tip_candidates(L, R):
+def tip_candidates(L, R, debug=None):
     """Near + metallic blobs, largest first: (area, median disparity, full-res box), and the full-res map of
     everything in front of the board. When the tool is close its wrist, ring and shaft form one blob running
-    off the border, so each blob is cut down to its pixels within TIP_LEN_MM of its tip end before boxing."""
+    off the border, so each blob is cut down to its pixels within TIP_LEN_MM of its tip end before boxing.
+    If `debug` is a dict it receives the half-res intermediates (cand = metallic map, blobs = per-candidate
+    blob / tip region / tip end, keyed like the returned box) for figures; nothing else changes."""
     s = STEREO_SCALE
     d = right_disparity(L, R)
     h, w = d.shape
@@ -901,16 +905,22 @@ def tip_candidates(L, R):
     ok = d > 0
     A = np.column_stack([xx[ok], yy[ok], np.ones(ok.sum())]); dv = d[ok]
     rng = np.random.default_rng(0)
-    best = None
+    best, best_score = None, None
     for _ in range(300):                       # board plane: disparity is affine in (x, y) for a plane
         idx = rng.choice(len(dv), 3, replace=False)
         try:
             coef = np.linalg.solve(A[idx], dv[idx])
         except np.linalg.LinAlgError:
             continue
-        inl = np.abs(A @ coef - dv) < 3.0
-        if best is None or inl.sum() > best.sum():
-            best = inl
+        res = dv - A @ coef
+        inl = np.abs(res) < 3.0
+        # The board is the BACKGROUND: points far behind a candidate plane rule it out. Without this, a washed-out
+        # (texture-poor) board leaves the tool as the largest planar set, the "board" is fit to the tool, and
+        # nothing counts as near (no tip in any frame). On a well-textured board nothing lies behind it, so the
+        # pick is unchanged.
+        score = int(inl.sum()) - BEHIND_PENALTY * int((res < -BEHIND_MARGIN * np.abs(A @ coef)).sum())
+        if best is None or score > best_score:
+            best, best_score = inl, score
     coef = np.linalg.lstsq(A[best], dv[best], rcond=None)[0]
     plane = coef[0] * xx + coef[1] * yy + coef[2]
     hsv = cv2.cvtColor(cv2.resize(R, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2HSV)
@@ -941,17 +951,28 @@ def tip_candidates(L, R):
         m = BOX_MARGIN * max(bw, bh)
         box = [int(max(0, x - m) * s), int(max(0, y - m) * s), int(min(w, x + bw + m) * s), int(min(h, y + bh + m) * s)]
         out.append((int(area), float(np.median(dk)), box))
+        if debug is not None:
+            debug.setdefault("blobs", {})[tuple(box)] = dict(blob=blob, tip=tip, tip_xy=(float(tx), float(ty)))
+    if debug is not None:
+        debug.update(cand=cand, scale=s)
     return sorted(out, key=lambda c: -c[0]), near_full
 
 
-def stereo_boxes(images, lefts):
+def stereo_boxes(images, lefts, names=None):
     """Largest candidate per frame, then re-pick in frames whose tip depth disagrees with the rest.
-    Returns the boxes, each frame's near-the-camera map and each frame's stereo time (s)."""
-    res, times = [], []
+    Returns the boxes, each frame's near-the-camera map and each frame's stereo time (s). With `names`
+    (one per image) the near map and the metallic-candidate map are saved to OUT_DIR/debug/ (not timed)."""
+    res, times, dbg = [], [], []
     for i in tqdm(range(len(images)), desc="  stereo boxes", leave=False):
         t0 = time.perf_counter()
-        res.append(tip_candidates(lefts[i], images[i]))
+        dbg.append({} if names is not None else None)
+        res.append(tip_candidates(lefts[i], images[i], debug=dbg[-1]))
         times.append(time.perf_counter() - t0)
+    if names is not None:
+        for nm, (_, near), dg in zip(names, res, dbg):
+            cv2.imwrite(os.path.join(OUT_DIR, "debug", f"near-{nm}.png"), 255 * near.astype(np.uint8))
+            cand = cv2.resize(dg["cand"], (img_W, img_H), interpolation=cv2.INTER_NEAREST)
+            cv2.imwrite(os.path.join(OUT_DIR, "debug", f"metallic-{nm}.png"), 255 * (cand > 0).astype(np.uint8))
     cands, nears = zip(*res)
     first = [c[0] for c in cands if c]
     if not first:
@@ -1089,7 +1110,8 @@ else:
     lut = edge_profile_table(frames[0]["K3"])
     rt_joint["edge_lut_s"] = time.perf_counter() - t0
     boxes, nears = [None] * N, [None] * N
-    for i, b, nr, ts in zip(TRAIN, *stereo_boxes([images[i] for i in TRAIN], [lefts[i] for i in TRAIN])):
+    for i, b, nr, ts in zip(TRAIN, *stereo_boxes([images[i] for i in TRAIN], [lefts[i] for i in TRAIN],
+                                                 names=[f"{frames[i]['frame_id']:04d}" for i in TRAIN])):
         boxes[i], nears[i] = b, nr
         rt_img[i]["stereo_box_s"] = ts
     for i in TRAIN:
@@ -1104,6 +1126,9 @@ else:
         box_masks[i] = box_grabcut(images[i], boxes[i], nears[i])
         rt_img[i]["mask_s"] += time.perf_counter() - t0
     USE = [i for i in USE if box_masks[i].sum() > 0]
+    if len(USE) < 4:
+        raise SystemExit(f"only {len(USE)} training frame(s) got a tool mask from the stereo box (PnP needs 4): "
+                         f"see the near-/metallic-/box_mask-*.png maps in {os.path.join(OUT_DIR, 'debug')}")
 
     t0 = time.perf_counter()
     X_init = pnp_init(USE, box_masks)
@@ -1122,6 +1147,11 @@ else:
             t0 = time.perf_counter()
             valid[i] = valid_map(frames[i], X)
             rt_img[i]["mask_s"] += time.perf_counter() - t0
+            if pas == 0:     # first-pass (box GrabCut) masks: what PnP used; later passes overwrite valid-*
+                cv2.imwrite(os.path.join(OUT_DIR, "debug", f"box_mask-{frames[i]['frame_id']:04d}.png"),
+                            255 * box_masks[i].astype(np.uint8))
+            cv2.imwrite(os.path.join(OUT_DIR, "debug", f"valid-{frames[i]['frame_id']:04d}.png"),
+                        (255 * valid[i]).astype(np.uint8))
         t0 = time.perf_counter()
         X_prev, X = X, fit_shared(USE, X, masks, valid, lut, desc=f"pass {pas + 1}/{args.mask_passes}")
         rt_joint["dr_passes_s"].append(time.perf_counter() - t0)
