@@ -1,0 +1,393 @@
+{
+  "ref_validation": {
+    "per_capture": {
+      "run1.1": {
+        "iou": 0.6628975261757202,
+        "rot_err_deg": 34.097305065943125,
+        "trans_err_mm": 14.6882313780575,
+        "trans_err_inplane_mm": 1.3731724549399407,
+        "trans_err_depth_mm": 14.613503765682907
+      },
+      "run1.2": {
+        "iou": 0.6411443387912943,
+        "rot_err_deg": 31.610566503491036,
+        "trans_err_mm": 8.158337793921707,
+        "trans_err_inplane_mm": 1.3408224423390698,
+        "trans_err_depth_mm": 8.033782871889368
+      },
+      "run1.3": {
+        "iou": 0.6876242443968841,
+        "rot_err_deg": 26.87588387754993,
+        "trans_err_mm": 9.207233909638761,
+        "trans_err_inplane_mm": 1.3610961338239296,
+        "trans_err_depth_mm": 9.096925462389077
+      },
+      "run1.4": {
+        "iou": 0.677139748177538,
+        "rot_err_deg": 29.58723330197057,
+        "trans_err_mm": 7.597407436836245,
+        "trans_err_inplane_mm": 1.8081046626682387,
+        "trans_err_depth_mm": 7.336407280372765
+      },
+      "run1.5": {
+        "iou": 0.6131244880932811,
+        "rot_err_deg": 30.427587585746874,
+        "trans_err_mm": 6.591038261869334,
+        "trans_err_inplane_mm": 1.9779042400463365,
+        "trans_err_depth_mm": 6.226169775866011
+      }
+    },
+    "pooled": {
+      "iou": {
+        "mean": 0.6563860691269435,
+        "median": 0.6676742055485274,
+        "std": 0.08336697456727812,
+        "max": 0.7890527757032612
+      },
+      "rot_err_deg": {
+        "mean": 30.519715266940306,
+        "median": 27.809019093592426,
+        "std": 15.650922816000392,
+        "max": 70.45805541081634
+      },
+      "trans_err_mm": {
+        "mean": 9.248449756064709,
+        "median": 8.646058719918479,
+        "std": 5.088759672776363,
+        "max": 20.927696554836846
+      },
+      "trans_err_inplane_mm": {
+        "mean": 1.5722199867635032,
+        "median": 1.4801246872664984,
+        "std": 0.9130544129876531,
+        "max": 5.457136843119132
+      },
+      "trans_err_depth_mm": {
+        "mean": 9.061357831240025,
+        "median": 8.377661152074081,
+        "std": 5.100543902771406,
+        "max": 20.815201575272376
+      }
+    }
+  },
+  "accuracy": {
+    "run1.1": {
+      "hand-eye (marker only)": {
+        "mean_clevis_displacement_mm": 2.8178065138431263,
+        "rotation_err_deg": 3.9995361287295155,
+        "base_origin_err_mm": 4.944350658493862,
+        "eval_mean_trans_err_mm": 2.791495804188976,
+        "eval_mean_rot_err_deg": 3.9995361287295297,
+        "eval_mean_iou_vs_gt": 0.536904514238109
+      },
+      "diff-render (markerless)": {
+        "mean_clevis_displacement_mm": 1.3163995043109533,
+        "rotation_err_deg": 4.604208314310059,
+        "base_origin_err_mm": 2.5872802434724322,
+        "eval_mean_trans_err_mm": 1.2982644178232445,
+        "eval_mean_rot_err_deg": 4.604208314309498,
+        "eval_mean_iou_vs_gt": 0.7451699724552008
+      }
+    },
+    "run1.2": {
+      "hand-eye (marker only)": {
+        "mean_clevis_displacement_mm": 0.6798791840825388,
+        "rotation_err_deg": 4.572448124916385,
+        "base_origin_err_mm": 7.154825400593124,
+        "eval_mean_trans_err_mm": 0.3918401406715738,
+        "eval_mean_rot_err_deg": 4.572448124916383,
+        "eval_mean_iou_vs_gt": 0.7687616118369682
+      },
+      "diff-render (markerless)": {
+        "mean_clevis_displacement_mm": 2.3942552436218354,
+        "rotation_err_deg": 5.460754238865896,
+        "base_origin_err_mm": 6.363496140541364,
+        "eval_mean_trans_err_mm": 2.1030758960085896,
+        "eval_mean_rot_err_deg": 5.460754238865563,
+        "eval_mean_iou_vs_gt": 0.5782139361353841
+      }
+    },
+    "run1.3": {
+      "hand-eye (marker only)": {
+        "mean_clevis_displacement_mm": 6.216472962723044,
+        "rotation_err_deg": 0.2721926816032159,
+        "base_origin_err_mm": 6.232251146569227,
+        "eval_mean_trans_err_mm": 6.218092973739833,
+        "eval_mean_rot_err_deg": 0.2721926816032122,
+        "eval_mean_iou_vs_gt": 0.29219723546446696
+      },
+      "diff-render (markerless)": {
+        "mean_clevis_displacement_mm": 1.8812323184759663,
+        "rotation_err_deg": 5.1245734530078835,
+        "base_origin_err_mm": 7.609108310514614,
+        "eval_mean_trans_err_mm": 2.075395315251767,
+        "eval_mean_rot_err_deg": 5.124573453008018,
+        "eval_mean_iou_vs_gt": 0.7281559482657136
+      }
+    },
+    "run1.4": {
+      "hand-eye (marker only)": {
+        "mean_clevis_displacement_mm": 9.255118165185742,
+        "rotation_err_deg": 0.5079633598848633,
+        "base_origin_err_mm": 9.301514892774215,
+        "eval_mean_trans_err_mm": 9.25128322587503,
+        "eval_mean_rot_err_deg": 0.5079633598848236,
+        "eval_mean_iou_vs_gt": 0.1903980201485515
+      },
+      "diff-render (markerless)": {
+        "mean_clevis_displacement_mm": 2.258187721109781,
+        "rotation_err_deg": 10.259848800389214,
+        "base_origin_err_mm": 8.044869919258977,
+        "eval_mean_trans_err_mm": 1.7140464826228992,
+        "eval_mean_rot_err_deg": 10.259848800387555,
+        "eval_mean_iou_vs_gt": 0.7717453140830045
+      }
+    },
+    "run1.5": {
+      "hand-eye (marker only)": {
+        "mean_clevis_displacement_mm": 4.072165942243084,
+        "rotation_err_deg": 2.6439361246134614,
+        "base_origin_err_mm": 4.9450044191924984,
+        "eval_mean_trans_err_mm": 4.056668270872242,
+        "eval_mean_rot_err_deg": 2.6439361246134636,
+        "eval_mean_iou_vs_gt": 0.4568075955544259
+      },
+      "diff-render (markerless)": {
+        "mean_clevis_displacement_mm": 2.9986250080417753,
+        "rotation_err_deg": 1.848602376818142,
+        "base_origin_err_mm": 3.8975353515257543,
+        "eval_mean_trans_err_mm": 3.04299197156426,
+        "eval_mean_rot_err_deg": 1.8486023768169872,
+        "eval_mean_iou_vs_gt": 0.6491728671624932
+      }
+    }
+  },
+  "stages": {
+    "run1.1": {
+      "stage": {
+        "suj": {
+          "trans_mm": 17.553481859063364,
+          "rot_deg": 9.494865875686306
+        },
+        "reg": {
+          "trans_mm": 1.4102665341633174,
+          "rot_deg": 9.494865875686306
+        },
+        "dr": {
+          "trans_mm": 1.2982641911419148,
+          "rot_deg": 4.604233640830342
+        },
+        "marker": {
+          "trans_mm": 2.79149655942085,
+          "rot_deg": 3.9995361287293694
+        }
+      },
+      "registration_shift_mm": 17.72004514666935
+    },
+    "run1.2": {
+      "stage": {
+        "suj": {
+          "trans_mm": 25.68628718820624,
+          "rot_deg": 5.099765541254381
+        },
+        "reg": {
+          "trans_mm": 3.292150985311069,
+          "rot_deg": 5.099765541254381
+        },
+        "dr": {
+          "trans_mm": 2.103076070857335,
+          "rot_deg": 5.460763491569918
+        },
+        "marker": {
+          "trans_mm": 0.3918402669606379,
+          "rot_deg": 4.572448124916322
+        }
+      },
+      "registration_shift_mm": 28.879058156387302
+    },
+    "run1.3": {
+      "stage": {
+        "suj": {
+          "trans_mm": 16.873591860993685,
+          "rot_deg": 7.120609641136889
+        },
+        "reg": {
+          "trans_mm": 1.3804835235789228,
+          "rot_deg": 7.120609641136889
+        },
+        "dr": {
+          "trans_mm": 2.075394763140251,
+          "rot_deg": 5.124553187295814
+        },
+        "marker": {
+          "trans_mm": 6.2180950993907755,
+          "rot_deg": 0.27219268159863186
+        }
+      },
+      "registration_shift_mm": 17.578395831246947
+    },
+    "run1.4": {
+      "stage": {
+        "suj": {
+          "trans_mm": 13.63851590920508,
+          "rot_deg": 1.4862088723996463
+        },
+        "reg": {
+          "trans_mm": 3.2656483399246903,
+          "rot_deg": 1.4862088723996463
+        },
+        "dr": {
+          "trans_mm": 1.7140457733963868,
+          "rot_deg": 10.25985525855521
+        },
+        "marker": {
+          "trans_mm": 9.25128490206382,
+          "rot_deg": 0.507963359882519
+        }
+      },
+      "registration_shift_mm": 14.45683229480096
+    },
+    "run1.5": {
+      "stage": {
+        "suj": {
+          "trans_mm": 20.70903014818103,
+          "rot_deg": 3.0206674200370505
+        },
+        "reg": {
+          "trans_mm": 5.1067938656657565,
+          "rot_deg": 3.0206674200370505
+        },
+        "dr": {
+          "trans_mm": 3.042991932915582,
+          "rot_deg": 1.8485901963351763
+        },
+        "marker": {
+          "trans_mm": 4.056669488762536,
+          "rot_deg": 2.643936124613792
+        }
+      },
+      "registration_shift_mm": 24.06241883103193
+    }
+  },
+  "mask_validation": {
+    "per_capture": {
+      "run1.1": {
+        "iou": 0.4832843718219664,
+        "iou_dr_region": 0.9154438947239818,
+        "rot_err_deg": 18.083894165560224,
+        "trans_err_mm": 6.868122146121751,
+        "trans_err_inplane_mm": 1.0801458198069223,
+        "trans_err_depth_mm": 6.7122231060443
+      },
+      "run1.2": {
+        "iou": 0.6599667683820192,
+        "iou_dr_region": 0.831692217595353,
+        "rot_err_deg": 31.184223091451845,
+        "trans_err_mm": 16.244608489361298,
+        "trans_err_inplane_mm": 1.6504087514810972,
+        "trans_err_depth_mm": 16.073361469120904
+      },
+      "run1.3": {
+        "iou": 0.6581449461826454,
+        "iou_dr_region": 0.9075250959198046,
+        "rot_err_deg": 13.567703391610047,
+        "trans_err_mm": 3.980043464221437,
+        "trans_err_inplane_mm": 1.0023434383471437,
+        "trans_err_depth_mm": 3.7544780145821868
+      },
+      "run1.4": {
+        "iou": 0.604196779375514,
+        "iou_dr_region": 0.8778129263708039,
+        "rot_err_deg": 21.448033310406466,
+        "trans_err_mm": 6.106407374240897,
+        "trans_err_inplane_mm": 1.3918879921825067,
+        "trans_err_depth_mm": 5.703241471849739
+      },
+      "run1.5": {
+        "iou": 0.6330359960367498,
+        "iou_dr_region": 0.8742303773339595,
+        "rot_err_deg": 20.285312546568594,
+        "trans_err_mm": 8.45618681976181,
+        "trans_err_inplane_mm": 1.937962418403193,
+        "trans_err_depth_mm": 7.825707246825782
+      }
+    },
+    "pooled": {
+      "iou": {
+        "mean": 0.6077257723597789,
+        "median": 0.6238999510824532,
+        "std": 0.0929700329695998,
+        "max": 0.7987858371056602
+      },
+      "iou_dr_region": {
+        "mean": 0.8813409023887805,
+        "median": 0.9031639952641954,
+        "std": 0.07821605043534852,
+        "max": 0.9704980842911878
+      },
+      "rot_err_deg": {
+        "mean": 20.91383330111944,
+        "median": 18.849485402780413,
+        "std": 13.383108640567395,
+        "max": 65.83704174009551
+      },
+      "trans_err_mm": {
+        "mean": 8.331073658741438,
+        "median": 4.946414695329505,
+        "std": 9.882514505239845,
+        "max": 56.398678502453976
+      },
+      "trans_err_inplane_mm": {
+        "mean": 1.4125496840441727,
+        "median": 1.081681182759229,
+        "std": 1.0543366705059556,
+        "max": 4.564530470312523
+      },
+      "trans_err_depth_mm": {
+        "mean": 8.013802261684582,
+        "median": 4.8289970245987135,
+        "std": 9.987138335859957,
+        "max": 56.28787939740848
+      }
+    }
+  },
+  "runtime_s": {
+    "run1.1": {
+      "registration": 27.203611842822284,
+      "sam2": 4.919835872016847,
+      "dr": 18.30335467401892,
+      "total": 50.42680238885805
+    },
+    "run1.2": {
+      "registration": 27.018643334973603,
+      "sam2": 5.701174134854227,
+      "dr": 18.17809880292043,
+      "total": 50.89791627274826
+    },
+    "run1.3": {
+      "registration": 24.501233397983015,
+      "sam2": 5.553936815820634,
+      "dr": 25.655347012914717,
+      "total": 55.710517226718366
+    },
+    "run1.4": {
+      "registration": 22.727087394800037,
+      "sam2": 5.915412893984467,
+      "dr": 22.901579865720123,
+      "total": 51.54408015450463
+    },
+    "run1.5": {
+      "registration": 23.47708580410108,
+      "sam2": 5.4152782103046775,
+      "dr": 24.082744107581675,
+      "total": 52.97510812198743
+    }
+  },
+  "health_fit_valid_iou": {
+    "run1.1": 0.9612390381207403,
+    "run1.2": 0.9131059388149998,
+    "run1.3": 0.9300280096827211,
+    "run1.4": 0.9379537259030407,
+    "run1.5": 0.9538347508020436
+  }
+}

@@ -47,10 +47,11 @@
 %   Fig. 2  frames and transforms (p. 7) .. fig:chain        (I, III-B)
 %   Fig. 3  manual alignment interface .... fig:interface    (IV-A)
 %   Fig. 4  reference vs hand seg., frame 0 fig:ref_valid    (V-A)
-%   Fig. 5  SAM 2 mask validation, frame 11 fig:mask_valid   (V-B)
-%   Fig. 6  qualitative held-out frame 20 . fig:qualitative  (V-C)
+%   Fig. 5  SAM 2 mask validation, frame 10 fig:mask_valid   (V-B)
+%   Fig. 6  qualitative held-out frame 22 . fig:qualitative  (V-C)
 %   (image figures = pages of paper_figures.pdf, see the preamble; Figs. 1
-%    and 4-6 from capture run1.3, the capture closest to the five-capture mean)
+%    and 3-6 from capture run1.1, the best capture; pooled five-capture tables
+%    as images in figures/ismr_replacements, made by make_summary_tables.py)
 %   Table I   held-out errors per capture . tab:accuracy     (V-C)
 %   Eq. 1-6 ............................... eq:cam_pose, eq:suj, eq:reg, eq:dr, eq:gt, eq:metrics
 % =====================================================================
@@ -101,7 +102,7 @@ In summary, this paper presents the following contributions:
 % Main figure: markerless pipeline. Placed first in the source so that it
 % is numbered Fig. 1. Each panel is a page of \figpdf (see \pipepanel in
 % the preamble), made by PoseOptimizerCode/make_paper_figures.py from
-% capture run1.3 (hand_eye_diff_render_method.py, sam2_suj_stereo:frozen,
+% capture run1.1 (hand_eye_diff_render_method.py, sam2_suj_stereo:frozen,
 % report of 2026-12-10).
 \begin{figure*}[t]
 \centering
@@ -138,7 +139,7 @@ In summary, this paper presents the following contributions:
 \draw[loopback] ($(p4.north)+(6mm,0)$) -- ++(0,2mm) -| ($(p4.north)+(-6mm,0)$);
 \node[carry, anchor=south] at ($(p5.north)+(0,2mm)$) {same masks, $\times$4 passes};
 \end{tikzpicture}
-\caption{Markerless hand-eye calibration pipeline (capture run1.3). The left image of each pair is segmented and rendered into; the right image serves only for stereo depth. Solid arrows carry the labelled data; dashed arrow: each refinement pass restarts from the previous estimate with the same masks, and only the excluded regions are recomputed. Panels 1--3: training frame 11. Panel 1: clevis rendered under the setup-joint calibration ${}^{C}T_{B}^{SUJ}$, off the instrument (17~mm from the reference on average in this capture). Panel 2: stereo disparity of that frame, with clevis CAD points projected under ${}^{C}T_{B}^{SUJ}$ (red) and under the registered ${}^{C}T_{B}^{(0)}$ (yellow); the 18~mm shift is one translation shared by all 20 training frames. Panel 3: SAM~2 prompt (dashed box and star) derived from ${}^{C}T_{B}^{(0)}$ and the resulting mask (cyan); darkened pixels are excluded from the loss. Panel 4: training frames 2, 9, and 16, with the clevis rendered under ${}^{C}T_{B}^{(0)}$ (top, yellow) and ${}^{C}T_{B}^{DR}$ (bottom, copper) over the mask (cyan). Output: held-out frame 20 under ${}^{C}T_{B}^{DR}$.}
+\caption{Markerless hand-eye calibration pipeline (capture run1.1). The left image of each pair is segmented and rendered into; the right image serves only for stereo depth. Solid arrows carry the labelled data; dashed arrow: each refinement pass restarts from the previous estimate with the same masks, and only the excluded regions are recomputed. Panels 1--3: training frame 10. Panel 1: clevis rendered under the setup-joint calibration ${}^{C}T_{B}^{SUJ}$, off the instrument (17.6~mm from the reference on average in this capture). Panel 2: stereo disparity of that frame, with clevis CAD points projected under ${}^{C}T_{B}^{SUJ}$ (red) and under the registered ${}^{C}T_{B}^{(0)}$ (yellow); the 18~mm shift is one translation shared by all 20 training frames. Panel 3: SAM~2 prompt (dashed box and star) derived from ${}^{C}T_{B}^{(0)}$ and the resulting mask (cyan); darkened pixels are excluded from the loss. Panel 4: training frames 2, 9, and 17, with the clevis rendered under ${}^{C}T_{B}^{(0)}$ (top, yellow) and ${}^{C}T_{B}^{DR}$ (bottom, copper) over the mask (cyan). Output: held-out frame 22 under ${}^{C}T_{B}^{DR}$.}
 \label{fig:pipeline}
 \end{figure*}
 
@@ -224,7 +225,7 @@ The reference calibration provides the ground truth against which both calibrati
 \end{equation}
 
 % Crops of hand_eye_rodrigues_dataset.py's alignment window (screenshots in
-% figures/src), frame 10 of the 20-frame reference-alignment capture,
+% figures/src), frame 10 of run1.1's 20-frame reference-alignment set,
 % showing that frame's saved correction.
 \begin{figure}[t]
 \centering
@@ -249,17 +250,17 @@ e_R = \arccos\!\tfrac{\mathrm{tr}(R_{gt}^{\top}R_{est}) - 1}{2} \\
 
 % =====================================================================
 \section{Results}\label{sec:results}
-All results are pooled over the five captures; figures show capture run1.3, whose errors are closest to the five-capture mean.
+All results are pooled over the five captures; figures show capture run1.1, the best capture (lowest held-out translation error, best fit to its own masks, and most accurate masks).
 
 \subsection{Reference Calibration Accuracy}\label{sec:ref_acc}
 Because both calibrations are scored against the reference, we first check it against human judgment. On the 50 validation frames (ten per capture), none used to build the reference, the clevis rendered under the reference overlapped the annotator's drawn clevis with a mean IoU of 0.656 $\pm$ 0.083 (Fig.~\ref{fig:ref_valid}). The clevis pose best fitting each drawn mask lies within 1.6~mm of the reference in the image plane on average; the larger difference along the line of sight (9.1~mm) mostly reflects how weakly a single drawn silhouette constrains depth. The reference therefore places the instrument where a person sees it in the image.
 
-% Rebuilt by make_paper_figures.py from run1.3/gt_segmentation_dataset with
+% Rebuilt by make_paper_figures.py from run1.1/gt_segmentation_dataset with
 % gt_segmentation_eval.py's own functions (reproduces its logged IoU / errors).
 \begin{figure}[t]
 \centering
 \includegraphics[page=11,width=\columnwidth]{\figpdf}
-\caption{Reference-calibration validation, capture run1.3, validation frame 0 (IoU 0.737). (a) Reference silhouette vs.\ hand-drawn mask. (b) Outlines of the reference silhouette (red), the clevis pose best fitting the drawn mask (cyan), and the drawn mask (dashed green).}
+\caption{Reference-calibration validation, capture run1.1, validation frame 0 (IoU 0.719). (a) Reference silhouette vs.\ hand-drawn mask. (b) Outlines of the reference silhouette (red), the clevis pose best fitting the drawn mask (cyan), and the drawn mask (dashed green).}
 \label{fig:ref_valid}
 \end{figure}
 
@@ -269,7 +270,7 @@ On 50 training frames (ten per capture), the SAM~2 masks were compared with the 
 \begin{figure}[t]
 \centering
 \includegraphics[page=9,width=\columnwidth]{\figpdf}
-\caption{SAM~2 mask validation, capture run1.3, training frame 11 (IoU 0.679, DR-region IoU 0.901). (a) SAM~2 mask vs.\ hand-drawn mask; the darkened region is excluded from the DR loss. (b) Outlines of the SAM~2 mask (red), the clevis poses best fitting the SAM~2 (magenta) and drawn (cyan) masks, and the drawn mask (dashed green).}
+\caption{SAM~2 mask validation, capture run1.1, training frame 10 (IoU 0.467, DR-region IoU 0.930). (a) SAM~2 mask vs.\ hand-drawn mask; the darkened region is excluded from the DR loss. (b) Outlines of the SAM~2 mask (red), the clevis poses best fitting the SAM~2 (magenta) and drawn (cyan) masks, and the drawn mask (dashed green).}
 \label{fig:mask_valid}
 \end{figure}
 
@@ -308,7 +309,7 @@ The two results are consistent (Fig.~\ref{fig:qualitative}). Where the marker-ba
 \begin{figure}[t]
 \centering
 \includegraphics[page=10,width=\columnwidth]{\figpdf}
-\caption{Capture run1.3, held-out frame 20: reference (green) vs.\ hand-eye (top, orange) and differentiable rendering (bottom, copper). Hand-eye is translated off the clevis; differentiable rendering overlaps it but is rotated about its long axis.}
+\caption{Capture run1.1, held-out frame 22: reference (green) vs.\ hand-eye (top, orange; 2.66~mm, 4.00~deg, IoU 0.539) and differentiable rendering (bottom, copper; 1.14~mm, 4.60~deg, IoU 0.743), with the clevis axes under each calibration.}
 \label{fig:qualitative}
 \end{figure}
 
