@@ -1,27 +1,28 @@
 """
-make_paper_figures.py -- every image figure of the paper (main2.tex) as one vector PDF,
-figures/paper_figures.pdf, one page per figure / panel, each page the size it is printed at so the text
-(real, searchable text, embedded TrueType) is 6-7 pt in the paper. Photos are embedded at ~400 dpi; outlines,
-markers, axes and legends are vector.
+make_paper_figures.py -- every image figure of the paper (main.tex) as one vector PDF, figures/paper_figures.pdf,
+one page per figure / panel, each page the size it is printed at so the text (real, searchable text, embedded
+TrueType) is 6-7 pt in the paper. Photos are embedded at ~400 dpi; outlines, markers, axes and legends are vector.
 
-Pages (\\includegraphics[page=N]{figures/paper_figures.pdf}):
-   1-6  fig:pipeline panels: inputs, 1 tip, 2 segmentation, 3 PnP, 4 DR, output
-   7    fig:chain      dVRK kinematic chain (dVRK manual SVG, labels enlarged; see make_fig_chain.py)
-   8    fig:interface  manual alignment GUI (screenshots in figures/src, made by gui_screenshot.py)
-   9    fig:mask_valid generated mask vs hand segmentation, frame 11
-  10    fig:qualitative held-out frame 15, reference vs hand-eye / diff-render
-  11    fig:ref_valid  reference calibration vs hand segmentation, frame 0 (from ISMR Template and Figures.pdf)
+Pages (\\includegraphics[page=N]{paper_figures.pdf}):
+   1-6  fig:pipeline panels: inputs, 1 setup-joint start, 2 stereo-kinematic registration, 3 SAM 2 segmentation,
+        4 DR, output
+   7    fig:chain       dVRK kinematic chain (dVRK manual SVG, labels enlarged; see make_fig_chain.py)
+   8    fig:interface   manual alignment GUI (screenshots in figures/src, made by gui_screenshot.py)
+   9    fig:mask_valid  SAM 2 mask vs hand segmentation (--mask-frame)
+  10    fig:qualitative held-out frame (--test-frame), reference vs hand-eye / diff-render
+  11    fig:ref_valid   reference calibration vs hand segmentation (--ref-frame of <run>/gt_segmentation_dataset)
 
-Data: the markerless run whose numbers the paper reports (Eval_Results_DiffRender_HandEye/
-eval_gt_dataset_markerless_dr_comparison.json, the 2026-11-01T16:32 fit on gt_dataset). The fit is not rerun
-(non-deterministic): its calibrations and the mask-baseline fit poses are read from the JSON; the deterministic
-steps before it (stereo tool box, first-pass box-GrabCut masks, PnP) are recomputed with
-hand_eye_diff_render_comparison.py's own functions (its definitions are executed, its main block is not) and the
-recomputed PnP is checked against the JSON's. Final-pass masks are the ones on disk (rebuilt from the final
-calibration, JSON auto_masks.note).
+Method (hand_eye_diff_render_method.py, default sam2_suj_stereo:frozen): setup-joint (SUJ) kinematic calibration ->
+stereo-kinematic registration (translation grid) -> SAM 2 masks prompted from it -> DR with frozen masks.
+
+Data: one capture of ~/MarkerlessCalibDatasets (--run, default run1.3, the run closest to the five-run mean). Nothing
+is refit: the calibrations come from the run's report JSON (<run>/initial_mask_methods_<run>_gt_hand_eye_dataset_
+sam2_suj_stereo_frozen.json), the SAM 2 masks / registration start from the report's init folder; the SUJ calibration
+and the stereo disparity are recomputed with hand_eye_diff_render_comparison.py's own (deterministic) functions and
+the SUJ calibration is checked against the run's. Ground truth / hand-eye only enter pages 9-11 (evaluation).
 
 Run from PoseOptimizerCode/ in the diff_render env (after make_fig_chain.py has written figures/src/chain.pdf):
-  python make_paper_figures.py
+  python make_paper_figures.py [--run run1.3] [--png-preview]
 """
 import os, sys, json, argparse, subprocess, tempfile
 
@@ -30,20 +31,31 @@ CMP = os.path.join(HERE, "hand_eye_diff_render_comparison.py")
 FIGS = os.path.normpath(os.path.join(HERE, "..", "figures"))
 
 ap = argparse.ArgumentParser()
+ap.add_argument("--runs-root", default=os.path.expanduser("~/MarkerlessCalibDatasets"))
+ap.add_argument("--run", default="run1.3", help="capture whose figures are drawn")
 ap.add_argument("--out", default=os.path.join(FIGS, "paper_figures.pdf"))
-ap.add_argument("--frame", type=int, default=14, help="training frame shown in the inputs/tip/seg panels")
-ap.add_argument("--dr-frames", type=int, nargs="+", default=[1, 8, 12])
-ap.add_argument("--test-frame", type=int, default=15)
-ap.add_argument("--mask-frame", type=int, default=11, help="frame of the generated-mask validation figure")
+ap.add_argument("--frame", type=int, default=11, help="training frame shown in the inputs / SUJ / stereo / SAM panels")
+ap.add_argument("--dr-frames", type=int, nargs="+", default=[2, 9, 16])
+ap.add_argument("--test-frame", type=int, default=20)
+ap.add_argument("--mask-frame", type=int, default=11, help="frame of the SAM 2 mask validation figure")
+ap.add_argument("--ref-frame", type=int, default=0, help="gt_segmentation_dataset frame of the reference validation")
 ap.add_argument("--textwidth-in", type=float, default=7.0, help="\\textwidth of the paper (ieeeconf letter)")
 ap.add_argument("--columnwidth-in", type=float, default=3.4, help="\\columnwidth of the paper")
 ap.add_argument("--png-preview", action="store_true", help="also write a PNG of every page next to the PDF")
 fa = ap.parse_args()
 
+RUN_DIR = os.path.join(fa.runs_root, fa.run)
+ROOT_DS = os.path.join(RUN_DIR, "gt_hand_eye_dataset")
+REPORT_DIR = os.path.join(ROOT_DS, "hand_eye_diff_render_method", "report_sam2_suj_stereo")
+RUN_JSON = os.path.join(RUN_DIR, f"initial_mask_methods_{fa.run}_gt_hand_eye_dataset_sam2_suj_stereo_frozen.json")
+METHODS_JSON = os.path.join(RUN_DIR, f"initial_mask_methods_{fa.run}_gt_hand_eye_dataset.json")
+
 # ── comparison-script definitions (no main block) ─────────────────────────────
 src = open(CMP).read()
 src = src[:src.index("# ══ Main: markerless calibration")]
-sys.argv = [CMP]
+sys.argv = [CMP, "--hand-eye-root", ROOT_DS, "--camera", "left",
+            "--out-dir", os.path.join(tempfile.gettempdir(), "paperfigs_cmp_out"),
+            "--eval-dir", os.path.join(tempfile.gettempdir(), "paperfigs_cmp_out")]
 sys.path.insert(0, HERE)
 G = dict(__file__=CMP, __name__="cmp_defs")
 exec(compile(src, CMP, "exec"), G)
@@ -53,48 +65,32 @@ import numpy as np, cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle, Patch, Circle
+from matplotlib.patches import Rectangle, Patch, FancyArrowPatch
 from matplotlib.lines import Line2D
 
-RUN_JSON = os.path.join(HERE, "..", "Eval_Results_DiffRender_HandEye", "eval_gt_dataset_markerless_dr_comparison.json")
 run = json.load(open(RUN_JSON))
 by_id = {f["frame_id"]: i for i, f in enumerate(frames)}
 TRAIN = [by_id[k] for k in run["train_frames"]]
-X_init_json, X_dr = to_mm(run["cam_T_base_pnp_init"]), to_mm(run["cam_T_base_diff_render"])
-with open(os.path.join(ROOT, VARIANTS_JSON)) as fh:
-    _meta = json.load(fh)["meta"]
-X_gt, X_marker = to_mm(_meta["cam_T_base_post_alignment"]), to_mm(_meta["cam_T_base_pre_alignment"])
-print(f"run: fit {run['generated_fit']}, train {run['train_frames']}")
+USE = [by_id[k] for k in run["inliers"]]
+X_reg, X_dr = to_mm(run["cam_T_base_pnp_init"]), to_mm(run["cam_T_base_diff_render"])
+X_gt, X_marker = to_mm(run["cam_T_base_ground_truth"]), to_mm(run["cam_T_base_marker_only"])
+init = json.load(open(os.path.join(REPORT_DIR, "init.json")))
+assert np.allclose(to_mm(init["cam_T_base_init"]), X_reg, atol=1e-6), "report start != init.json start"
+X_suj = suj_calibration(TRAIN)
+_m = {m["method"]: m for m in json.load(open(METHODS_JSON))["methods"]}
+d_mm, d_deg = calib_change(to_mm(_m["suj_render"]["cam_T_base_init"]), X_suj, TRAIN)
+print(f"{fa.run}: fit {run['generated']}, train {run['train_frames']}; recomputed SUJ vs run's: "
+      f"{d_mm:.3f} mm / {d_deg:.3f} deg")
+assert d_mm < 0.01 and d_deg < 0.01, "recomputed setup-joint calibration differs from the run's"
 
-# ── recompute stereo boxes, first-pass masks, PnP (deterministic) ─────────────
 images = {i: cv2.imread(frames[i]["img_path"]) for i in range(N)}
-lefts = {i: cv2.imread(frames[i]["left_path"]) for i in TRAIN}
-cache = os.path.join(OUT_DIR, "debug", "paper_fig_cache.npz")
-if os.path.exists(cache):
-    z = np.load(cache, allow_pickle=True)
-    boxes, nears, box_masks, dbgs = z["boxes"].item(), z["nears"].item(), z["box_masks"].item(), z["dbgs"].item()
-else:
-    dbgs, res = {}, {}
-    for i in TRAIN:
-        dbgs[i] = {}
-        res[i] = tip_candidates(lefts[i], images[i], debug=dbgs[i])
-    first = [res[i][0][0] for i in TRAIN if res[i][0]]            # same pick as stereo_boxes()
-    d_med = float(np.median([c[1] for c in first]))
-    boxes, nears = {}, {}
-    for i in TRAIN:
-        c = res[i][0]
-        agree = [x for x in c if abs(x[1] / d_med - 1) <= DEPTH_AGREE]
-        pick = agree[0] if agree else (c[0] if c else None)
-        boxes[i], nears[i] = (pick[2] if pick else None), res[i][1]
-    box_masks = {i: box_grabcut(images[i], boxes[i], nears[i]) for i in TRAIN}
-    np.savez_compressed(cache, boxes=boxes, nears=nears, box_masks=box_masks, dbgs=dbgs)
-USE = [i for i in TRAIN if boxes[i] is not None and box_masks[i].sum() > 0]
-assert [frames[i]["frame_id"] for i in USE] == run["tip_found"], "tip-found frames differ from the run"
-d_mm, d_deg = calib_change(X_init_json, pnp_init(USE, box_masks), USE)
-print(f"recomputed PnP vs run's PnP init: {d_mm:.3f} mm / {d_deg:.3f} deg")
-if d_mm > 0.5 or d_deg > 0.5:
-    print("WARNING: recomputed first-pass masks do not reproduce the run's PnP (panel 3 dots may differ)")
-X_init = X_init_json
+others = {i: cv2.imread(frames[i]["other_path"]) for i in range(N)}
+G["images"], G["others"] = images, others          # stereo_maps() reads these
+
+
+def sam_mask(i):
+    """The run's SAM 2 mask (= the frozen DR target) of frame i."""
+    return cv2.imread(os.path.join(REPORT_DIR, f"mask-{frames[i]['frame_id']:04d}.png"), 0) > 127
 
 
 # ══ Figure helpers ═════════════════════════════════════════════════════════════
@@ -186,16 +182,17 @@ def legend(ax, handles, loc="upper left", fs=FS_TAG, **kw):
     return lg
 
 
-def final_mask(i):
-    return cv2.imread(os.path.join(OUT_DIR, "masks", f"mask-{frames[i]['frame_id']:04d}.png"), 0) > 0
+SUJ_C = np.array([0.95, 0.25, 0.20])    # red: setup-joint calibration
+REG_C = np.array([1.00, 0.85, 0.10])    # yellow: after stereo-kinematic registration (= DR start)
 
 
 # ══ Pages 1-6: pipeline panels ═════════════════════════════════════════════════
 fi = by_id[fa.frame]
-bx = boxes[fi]
-bcx, bcy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
 AR = PANEL_W / PANEL_H
-CROP = crop_box(bcx, bcy + 40, max(720, 1.12 * (bx[3] - bx[1]), 1.12 * (bx[2] - bx[0]) / AR), AR)
+m_sam = sam_mask(fi)
+sil_suj, sil_reg = render_mask(X_suj, fi), render_mask(X_reg, fi)
+ys, xs = np.nonzero(m_sam | sil_suj | sil_reg)
+CROP = crop_box(xs.mean(), ys.mean(), max(1.25 * np.ptp(ys), 1.15 * np.ptp(xs) / AR, 560), AR)
 
 
 def cad_render(size=700):
@@ -219,83 +216,85 @@ def cad_render(size=700):
     return im[max(0, ys.min() - p):ys.max() + p, max(0, xs.min() - p):xs.max() + p]
 
 
-# -- Inputs
+# -- Inputs: stereo pair, CAD model, joint readings (PSM + setup joints)
 fig = new_fig(PANEL_W, PANEL_H)
-sbox = crop_box(bcx, bcy + 80, 900, 16 / 9 * 1.0)
+sbox = crop_box(xs.mean(), ys.mean(), 900, 16 / 9)
 lw_ = 0.50
-for k, (im, lab) in enumerate([(cv2.cvtColor(lefts[fi], cv2.COLOR_BGR2RGB).astype(np.float32) / 255, "left"),
-                               (rgb(fi), "right")]):
+for k, (im, lab) in enumerate([(rgb(fi), "left"),
+                               (cv2.cvtColor(others[fi], cv2.COLOR_BGR2RGB).astype(np.float32) / 255, "right")]):
     h_ax = lw_ * PANEL_W / (16 / 9) / PANEL_H
     ax = axes(fig, (0.0, 1 - (k + 1) * h_ax - k * 0.02, lw_, h_ax))
     show(ax, im, sbox); tag(ax, lab, xy=(0.04, 0.94))
 ax = axes(fig, (0.54, 0.40, 0.44, 0.58))
-cad = cad_render()
-ax.imshow(cad, interpolation="none"); ax.set_axis_off()
+ax.imshow(cad_render(), interpolation="none"); ax.set_axis_off()
 fig.text(0.76, 0.36, "clevis CAD model", fontsize=FS_TAG, ha="center", va="center")
 ax = axes(fig, (0.53, 0.0, 0.47, 0.30)); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
 jx, jy = [0.03, 0.12, 0.21, 0.29], [0.30, 0.70, 0.45, 0.78]
 ax.plot(jx, jy, color="0.35", lw=1.6, solid_capstyle="round", zorder=1)
 ax.scatter(jx[:3], jy[:3], s=9, c="white", edgecolors="0.2", linewidths=0.6, zorder=2)
 ax.text(0.68, 0.66, r"$q_1, q_2, \ldots, q_N$", fontsize=FS_LAB, ha="center", va="center")
-ax.text(0.68, 0.22, "joint readings", fontsize=FS_TAG, ha="center", va="center")
+ax.text(0.62, 0.22, "PSM + SUJ", fontsize=FS_TAG, ha="center", va="center")
 save(fig, "pipeline_inputs")
 
-# -- 1: tip localization
-dg = dbgs[fi]
-s = dg["scale"]
-up = lambda m: cv2.resize(m.astype(np.uint8), (img_W, img_H), interpolation=cv2.INTER_NEAREST) > 0
-blob = dg["blobs"][tuple(bx)]
-NEAR_C = np.array([0.25, 0.45, 1.0])
+# -- 1: setup-joint start (clevis rendered under the SUJ calibration, off the instrument)
 fig = new_fig(PANEL_W, PANEL_H); ax = axes(fig, (0, 0, 1, 1))
-show(ax, blend(rgb(fi), nears[fi] > 0, NEAR_C, 0.35), CROP)
-contour(ax, up(dg["cand"]) & ~up(blob["blob"]), "white", 0.4)
-contour(ax, up(blob["blob"]), (1.0, 0.85, 0.1), 0.8)
-ax.add_patch(Rectangle((bx[0], bx[1]), bx[2] - bx[0], bx[3] - bx[1], fill=False, ec=(1, 0.15, 0.15), lw=1.0, zorder=4))
-tx, ty = blob["tip_xy"]
-ax.plot(tx * s, ty * s, "o", ms=3.2, mfc=(1, 0.15, 0.15), mec="white", mew=0.5, zorder=5)
-legend(ax, [Patch(fc=NEAR_C, alpha=0.6, label="in front of table"),
-            Line2D([], [], color=(1.0, 0.85, 0.1), lw=1.2, label="metallic region"),
-            Line2D([], [], color=(1, 0.15, 0.15), lw=1.0, marker="o", ms=3, mec="white", mew=0.4,
-                   label="tip and box")], loc="lower left")
-save(fig, "pipeline_tip")
+show(ax, blend(rgb(fi), sil_suj, SUJ_C, 0.5), CROP)
+contour(ax, sil_suj, SUJ_C, 0.8)
+legend(ax, [Patch(fc=SUJ_C, ec=SUJ_C, alpha=0.7, label=r"clevis under ${}^{C}T_{B}^{SUJ}$")], loc="lower left")
+save(fig, "pipeline_suj")
 
-# -- 2: segmentation (final-pass mask, excluded regions darkened)
-m = final_mask(fi)
+# -- 2: stereo-kinematic registration (disparity, clevis points before / after the translation search)
+disp, _ = stereo_maps(fi)
+s_ = STEREO_SCALE
+dfull = cv2.resize(disp, (img_W, img_H), interpolation=cv2.INTER_NEAREST)
+x0, y0, x1, y1 = CROP
+win = dfull[y0:y1, x0:x1]
+lo, hi = np.percentile(win[win > 0], [2, 98]) if (win > 0).any() else (0, 1)
+cm = plt.get_cmap("magma")((np.clip(dfull, lo, hi) - lo) / max(hi - lo, 1e-6))[..., :3].astype(np.float32)
+cm[dfull <= 0] = 0.15
+pts = verts_np[np.random.default_rng(0).choice(len(verts_np), min(REG_PTS, len(verts_np)), replace=False)]
+
+
+def proj_pts(X, i):
+    T = RECT @ X @ frames[i]["B"]
+    c = T[:3, :3] @ pts.T + T[:3, 3:4]
+    uv = frames[i]["K3"] @ c
+    return (uv[:2] / uv[2]).T
+
+
+p_suj, p_reg = proj_pts(X_suj, fi), proj_pts(X_reg, fi)
+fig = new_fig(PANEL_W, PANEL_H); ax = axes(fig, (0, 0, 1, 1))
+show(ax, cm * 0.85, CROP)
+ax.plot(p_suj[:, 0], p_suj[:, 1], ".", ms=1.4, color=SUJ_C, zorder=4)
+ax.plot(p_reg[:, 0], p_reg[:, 1], ".", ms=1.4, color=REG_C, zorder=4)
+a0, a1 = p_suj.mean(0), p_reg.mean(0)
+ax.add_patch(FancyArrowPatch(a0, a1, arrowstyle="-|>", mutation_scale=6, lw=0.8, color="white", zorder=5,
+                             shrinkA=2, shrinkB=2))
+legend(ax, [Line2D([], [], ls="", marker="o", ms=2.5, color=SUJ_C, label=r"${}^{C}T_{B}^{SUJ}$"),
+            Line2D([], [], ls="", marker="o", ms=2.5, color=REG_C, label=r"${}^{C}T_{B}^{(0)}$"),
+            Patch(fc=plt.get_cmap("magma")(0.7), label="stereo disparity")], loc="lower left")
+tag(ax, f"{run['registration']['correction_mm']:.0f} mm shift, all frames", xy=(0.97, 0.96), ha="right")
+save(fig, "pipeline_reg")
+
+# -- 3: SAM 2 segmentation (prompt from the registration; excluded regions at the final estimate darkened)
+pr = sam2_prompt(X_reg, fi)
 V = valid_map(frames[fi], X_dr) > 0.5
 img = rgb(fi); img[~V] *= 0.3
-img = blend(img, m & V, MASK_C, 0.45)
-img = blend(img, m & ~V, MASK_C, 0.18)
+img = blend(img, m_sam & V, MASK_C, 0.45)
+img = blend(img, m_sam & ~V, MASK_C, 0.18)
+bx = pr["box"]
+SCROP = crop_box((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2, max(1.45 * (bx[3] - bx[1]), 1.3 * (bx[2] - bx[0]) / AR), AR)
 fig = new_fig(PANEL_W, PANEL_H); ax = axes(fig, (0, 0, 1, 1))
-show(ax, img, CROP)
-contour(ax, m, MASK_C, 0.7)
-legend(ax, [Patch(fc=MASK_C, ec=MASK_C, alpha=0.7, label=r"mask $S_i^{obs}$"),
-            Patch(fc=(0.12, 0.12, 0.12), label="excluded from loss")], loc="lower left")
-save(fig, "pipeline_seg")
-
-# -- 3: PnP correspondences over all training frames
-K3 = frames[0]["K3"]
-dots = np.array([[np.nonzero(box_masks[i])[1].mean(), np.nonzero(box_masks[i])[0].mean()] for i in USE])
-crosses = []
-for i in USE:
-    p = RECT @ X_init @ frames[i]["B"]
-    c = p[:3, :3] @ SPHERE_C_NP + p[:3, 3]
-    crosses.append((K3 @ c)[:2] / c[2])
-crosses = np.array(crosses)
-pts = np.vstack([dots, crosses])
-bg = np.mean([rgb(i) for i in USE], axis=0) * 0.75
-cx, cy = pts.mean(0)
-pbox = crop_box(cx, cy - 25, max(np.ptp(pts[:, 1]) + 230, (np.ptp(pts[:, 0]) + 160) / AR), AR)
-fig = new_fig(PANEL_W, PANEL_H); ax = axes(fig, (0, 0, 1, 1))
-show(ax, bg, pbox)
-for d, c in zip(dots, crosses):
-    ax.plot([d[0], c[0]], [d[1], c[1]], color=(1, 0.9, 0.3), lw=0.6, zorder=3)
-ax.plot(dots[:, 0], dots[:, 1], "o", ms=2.8, mfc=MASK_C, mec="k", mew=0.3, zorder=4)
-ax.plot(crosses[:, 0], crosses[:, 1], "x", ms=3.2, mew=0.9, color=INIT_C, zorder=4)
-legend(ax, [Line2D([], [], ls="", marker="o", ms=3, mfc=MASK_C, mec="k", mew=0.3, label="mask centroid"),
-            Line2D([], [], ls="", marker="x", ms=3.5, mew=0.9, color=INIT_C,
-                   label=r"clevis centre, ${}^{C}T_{B}^{(0)}$")], loc="upper left")
-tag(ax, f"{len(USE)} training frames", xy=(0.97, 0.04), ha="right", va="bottom")
-save(fig, "pipeline_pnp")
+show(ax, img, SCROP)
+contour(ax, m_sam, MASK_C, 0.7)
+ax.add_patch(Rectangle((bx[0], bx[1]), bx[2] - bx[0], bx[3] - bx[1], fill=False, ec=REG_C, lw=0.9, ls="--",
+                       zorder=4))
+for px, py in pr["pos"]:
+    ax.plot(px, py, "*", ms=5, mfc=REG_C, mec="k", mew=0.3, zorder=5)
+legend(ax, [Line2D([], [], color=REG_C, lw=0.9, ls="--", marker="*", ms=4, mec="k", mew=0.3, label="prompt"),
+            Patch(fc=MASK_C, ec=MASK_C, alpha=0.7, label=r"mask $S_i^{obs}$"),
+            Patch(fc=(0.12, 0.12, 0.12), label="excluded from loss")], loc="upper left")
+save(fig, "pipeline_sam")
 
 # -- 4: DR before / after on a few frames
 sel = [by_id[k] for k in fa.dr_frames]
@@ -303,13 +302,13 @@ fig = new_fig(PANEL_W, PANEL_H)
 ncol, lab_w = len(sel), 0.075
 cw, ch = (1 - lab_w) / ncol, 0.5
 for c, i in enumerate(sel):
-    m = final_mask(i)
-    r0, r1 = render_mask(X_init, i), render_mask(X_dr, i)
-    ys, xs = np.nonzero(m | r1)
+    m = sam_mask(i)
+    r0, r1 = render_mask(X_reg, i), render_mask(X_dr, i)
+    ys_, xs_ = np.nonzero(m | r1 | r0)
     car = cw * PANEL_W / (ch * PANEL_H)
-    hh = 1.2 * max(np.ptp(ys), np.ptp(xs) / car)
-    cbox = crop_box(xs.mean(), ys.mean(), hh, car)
-    for rr, (rm, col) in enumerate([(r0, INIT_C), (r1, DR_C)]):
+    hh = 1.15 * max(np.ptp(ys_), np.ptp(xs_) / car)
+    cbox = crop_box(xs_.mean(), ys_.mean(), hh, car)
+    for rr, (rm, col) in enumerate([(r0, REG_C), (r1, DR_C)]):
         ax = axes(fig, (lab_w + c * cw + 0.006, 1 - (rr + 1) * ch + 0.008, cw - 0.012, ch - 0.016))
         img = blend(rgb(i) * 0.8, m, MASK_C, 0.45)
         img = blend(img, rm, col, 0.45)
@@ -324,9 +323,9 @@ save(fig, "pipeline_dr")
 # -- Output: held-out frame under the DR calibration
 ti = by_id[fa.test_frame]
 r1 = render_mask(X_dr, ti)
-ys, xs = np.nonzero(r1)
+ys_, xs_ = np.nonzero(r1)
 fig = new_fig(PANEL_W, PANEL_H); ax = axes(fig, (0, 0, 1, 1))
-show(ax, blend(rgb(ti), r1, DR_C, 0.5), crop_box(xs.mean(), ys.mean() + 40, 720, AR))
+show(ax, blend(rgb(ti), r1, DR_C, 0.5), crop_box(xs_.mean(), ys_.mean() + 40, 720, AR))
 contour(ax, r1, DR_C, 0.8)
 tag(ax, f"held-out frame {fa.test_frame}")
 save(fig, "pipeline_output")
@@ -366,21 +365,20 @@ for (b, im), h, letters in zip([(B_STATUS, big), (B_TOOL, big), (B_SLIDERS, smal
 save(fig, "interface")
 
 
-# ══ Page 9: generated mask vs hand segmentation (frame --mask-frame) ═══════════
+# ══ Page 9: SAM 2 mask vs hand segmentation (frame --mask-frame) ══════════════
 sys.path.insert(0, os.path.expanduser("~/hand_eye_collection_scripts"))
 import gt_segmentation_eval as seg
 mb = {r["frame_id"]: r for r in run["mask_baseline"]["frames"]}[fa.mask_frame]
 mi = by_id[fa.mask_frame]
-ann = seg.load_annotations(run["mask_baseline"]["hand_segmentation_dir"])
-hand = cv2.imread(os.path.join(run["mask_baseline"]["hand_segmentation_dir"],
-                               ann["frames"][str(fa.mask_frame)]["mask"]), cv2.IMREAD_GRAYSCALE) > 127
-gen = final_mask(mi)
+hand_dir = run["mask_baseline"]["hand_segmentation_dir"]
+ann = seg.load_annotations(hand_dir)
+hand = cv2.imread(os.path.join(hand_dir, ann["frames"][str(fa.mask_frame)]["mask"]), cv2.IMREAD_GRAYSCALE) > 127
+gen = sam_mask(mi)
 v = valid_map(frames[mi], X_dr) > 0.5
 model = seg.ClevisModel(os.path.join(args.model_root, "joint.stl"))
 fm = {k: seg.render_silhouette(model, np.array(mb[f"pose_{k}_fit"]), frames[mi]["K3"], (img_W, img_H)) > 127
       for k in ("hand", "auto")}
 x0, y0, x1, y1 = seg.crop_window([hand, gen, fm["hand"], fm["auto"]], (img_W, img_H))
-# square-ish crop, same for both panels
 side = max(x1 - x0, y1 - y0)
 mbox = crop_box((x0 + x1) / 2, (y0 + y1) / 2, side, 1.0)
 img8 = cv2.cvtColor(images[mi], cv2.COLOR_BGR2RGB)
@@ -391,8 +389,8 @@ pw = (W - 0.06) / 2
 leg_h = 0.42
 H = pw + leg_h + 0.17
 fig = new_fig(W, H)
-axL = axes(fig, (0, (leg_h) / H, pw / W, pw / H))
-axR = axes(fig, ((pw + 0.06) / W, (leg_h) / H, pw / W, pw / H))
+axL = axes(fig, (0, leg_h / H, pw / W, pw / H))
+axR = axes(fig, ((pw + 0.06) / W, leg_h / H, pw / W, pw / H))
 show(axL, p_iou, mbox)
 show(axR, rgb(mi), mbox)
 for msk, col, lw, ls in [(gen, (1, 0, 0), 0.8, "-"), (fm["auto"], (1, 0, 1), 0.8, "-"),
@@ -401,13 +399,13 @@ for msk, col, lw, ls in [(gen, (1, 0, 0), 0.8, "-"), (fm["auto"], (1, 0, 1), 0.8
 for ax, L in ((axL, "(a) mask overlap"), (axR, "(b) best-fit clevis poses")):
     ax.text(0.5, 1.0 + 0.03 / pw, L, transform=ax.transAxes, fontsize=FS_LAB, ha="center", va="bottom")
 kw = dict(fontsize=FS_TAG, frameon=False, handlelength=1.3, handletextpad=0.4, labelspacing=0.2, borderaxespad=0)
-axL.legend(handles=[Patch(color=(1, 0.86, 0), label="overlap"), Patch(color=(1, 0, 0), label="generated only"),
+axL.legend(handles=[Patch(color=(1, 0.86, 0), label="overlap"), Patch(color=(1, 0, 0), label="SAM 2 only"),
                     Patch(color=(0, 0.78, 0), label="hand-drawn only"),
                     Patch(color=(0.3, 0.3, 0.3), label="excluded from loss")],
            loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=2, columnspacing=0.8, **kw)
-axR.legend(handles=[Line2D([], [], color=(1, 0, 0), lw=1, label="generated mask"),
+axR.legend(handles=[Line2D([], [], color=(1, 0, 0), lw=1, label="SAM 2 mask"),
                     Line2D([], [], color=(0, 0.85, 0), lw=1, ls="--", label="hand-drawn mask"),
-                    Line2D([], [], color=(1, 0, 1), lw=1, label="fit to generated"),
+                    Line2D([], [], color=(1, 0, 1), lw=1, label="fit to SAM 2"),
                     Line2D([], [], color=(0, 1, 1), lw=1, label="fit to hand-drawn")],
            loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=2, columnspacing=0.8, **kw)
 save(fig, "mask_valid")
@@ -451,7 +449,7 @@ y = H - head_h
 for name, X, col, met in rows:
     y -= title_h
     fig.text(0.5, (y + title_h * 0.45) / H,
-             f"{name}:  {met['trans_err_mm']:.2f} mm,  {met['rot_err_deg']:.2f}\u00b0"
+             f"{name}:  {met['trans_err_mm']:.2f} mm,  {met['rot_err_deg']:.2f}°"
              f",  IoU {met['iou_vs_gt']:.3f}", fontsize=FS_LAB, ha="center", va="center")
     y -= ph
     for c, (key, X_, cc) in enumerate([("gt", X_gt, GT_C), (name, X, col)]):
@@ -462,32 +460,51 @@ for name, X, col, met in rows:
 save(fig, "qualitative")
 
 
-# ══ Page 11: reference calibration vs hand segmentation (old Fig. 2) ═══════════
-# Taken from "ISMR Template and Figures.pdf" (its Figure 2, extracted with pdfimages into figures/src/ref_valid_*.png):
-# gt_segmentation_eval.py deletes its images and masks after writing its report, so the panels cannot be rebuilt.
-# The legends baked into the bottom-right corners are cropped off and redrawn as vector text below the panels.
-ra = cv2.cvtColor(cv2.imread(os.path.join(FIGS, "src", "ref_valid_a.png")), cv2.COLOR_BGR2RGB).astype(np.float32) / 255
-rb = cv2.cvtColor(cv2.imread(os.path.join(FIGS, "src", "ref_valid_b.png")), cv2.COLOR_BGR2RGB).astype(np.float32) / 255
-CUT_Y = 448                                       # above the baked-in legends
-cw_ = min(ra.shape[1], rb.shape[1])
+# ══ Page 11: reference calibration vs hand segmentation (<run>/gt_segmentation_dataset, --ref-frame) ═══
+# Rebuilt with gt_segmentation_eval.py's own functions (same model, silhouette, seed and restarts as its evaluation;
+# the reference frame is the first evaluated, so the fit's random starts are the evaluation's).
+SEG_DIR = os.path.join(RUN_DIR, "gt_segmentation_dataset")
+recs = {int(r["frame_index"]): r for r in seg.load_gt_records(SEG_DIR)}
+sann = seg.load_annotations(SEG_DIR)
+evaluated = [k for k in sorted(recs) if sann["frames"].get(str(k), {}).get("status") == "saved"]
+assert evaluated and evaluated[0] == fa.ref_frame, "--ref-frame must be the first evaluated frame (fit seeding)"
+rec = recs[fa.ref_frame]
+drawn = cv2.imread(os.path.join(SEG_DIR, sann["frames"][str(fa.ref_frame)]["mask"]), cv2.IMREAD_GRAYSCALE) > 127
+rimg = cv2.imread(os.path.join(SEG_DIR, seg.rect_image(rec)))
+Kr = seg.rect_camera_matrix(rec)
+size = (drawn.shape[1], drawn.shape[0])
+T_ref = seg.cam_T_joint_model(np.array(rec["cam_T_shaft_end"], float), np.array(rec["cam_T_gripper"], float))
+gt_m = seg.render_silhouette(model, T_ref, Kr, size) > 127
+T_fit = seg.fit_pose_to_mask(model, Kr, drawn, T_ref, seg.crop_window([gt_m, drawn], size, margin_frac=0.5), 4,
+                             np.random.default_rng(0))
+fit_m = seg.render_silhouette(model, T_fit, Kr, size) > 127
+ref_iou, perr = seg.iou(gt_m, drawn), seg.pose_error(T_ref, T_fit)
+logged = {r["frame_index"]: r for r in json.load(open(os.path.join(SEG_DIR, "segmentation_eval.json")))["results"]}
+print(f"  reference frame {fa.ref_frame}: IoU {ref_iou:.3f} (evaluation: {logged[fa.ref_frame]['iou']:.3f}), "
+      f"rot {perr['rot_err_deg']:.2f} deg, trans {perr['trans_err_mm']:.2f} mm "
+      f"(evaluation: {logged[fa.ref_frame]['rot_err_deg']:.2f} / {logged[fa.ref_frame]['trans_err_mm']:.2f})")
+x0, y0, x1, y1 = seg.crop_window([gt_m, drawn, fit_m], size)
+rbox = crop_box((x0 + x1) / 2, (y0 + y1) / 2, max(x1 - x0, y1 - y0), 1.0)
+rrgb = cv2.cvtColor(rimg, cv2.COLOR_BGR2RGB)
 W = fa.columnwidth_in
 pw = (W - 0.06) / 2
-ph = pw * CUT_Y / cw_
 leg_h = 0.30
-H = ph + leg_h + 0.17
+H = pw + leg_h + 0.17
 fig = new_fig(W, H)
-axL = axes(fig, (0, leg_h / H, pw / W, ph / H))
-axR = axes(fig, ((pw + 0.06) / W, leg_h / H, pw / W, ph / H))
-show(axL, ra, (0, 0, cw_, CUT_Y))
-show(axR, rb, (0, 0, cw_, CUT_Y))
+axL = axes(fig, (0, leg_h / H, pw / W, pw / H))
+axR = axes(fig, ((pw + 0.06) / W, leg_h / H, pw / W, pw / H))
+show(axL, seg.iou_panel(rrgb, drawn, gt_m).astype(np.float32) / 255, rbox)
+show(axR, rrgb.astype(np.float32) / 255, rbox)
+for msk, col, ls in [(gt_m, (1, 0, 0), "-"), (fit_m, (0, 1, 1), "-"), (drawn, (0, 0.78, 0), "--")]:
+    contour(axR, msk, col, 0.8, ls)
 for ax, L in ((axL, "(a) silhouette overlap"), (axR, "(b) best-fit clevis pose")):
-    ax.text(0.5, 1.0 + 0.03 / ph, L, transform=ax.transAxes, fontsize=FS_LAB, ha="center", va="bottom")
+    ax.text(0.5, 1.0 + 0.03 / pw, L, transform=ax.transAxes, fontsize=FS_LAB, ha="center", va="bottom")
 axL.legend(handles=[Patch(color=(1, 0.86, 0), label="overlap"), Patch(color=(1, 0, 0), label="reference only"),
                     Patch(color=(0, 0.78, 0), label="hand-drawn only")],
            loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=2, columnspacing=0.8, **kw)
 axR.legend(handles=[Line2D([], [], color=(1, 0, 0), lw=1, label="reference"),
                     Line2D([], [], color=(0, 1, 1), lw=1, label="best fit to drawn"),
-                    Line2D([], [], color=(0, 0.78, 0), lw=1, label="hand-drawn")],
+                    Line2D([], [], color=(0, 0.78, 0), lw=1, ls="--", label="hand-drawn")],
            loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=2, columnspacing=0.8, **kw)
 save(fig, "ref_valid")
 

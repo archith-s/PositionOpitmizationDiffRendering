@@ -1,6 +1,6 @@
 """
 hand_eye_diff_render_comparison.py — MARKERLESS hand-eye calibration (cam_raw_T_base,
-the PSM RCM base in the raw right-camera frame) by differentiable rendering of the
+the PSM RCM base in the raw REFERENCE-camera frame) by differentiable rendering of the
 LND clevis (SurgRIPE joint.stl), compared against the marker-based calibrations of
 a hand-eye capture.
 
@@ -10,12 +10,16 @@ Three calibrations, all scored against the same reference:
                    + hand_eye_rodrigues_dataset.py GUI) -- calibration_variants.json's
                    meta.cam_T_base_post_alignment.
   * MARKER ONLY  : the raw camera_registration.py result -- meta.cam_T_base_pre_alignment.
-  * DIFF-RENDER  : estimated here with NO location prior of any kind.
+  * DIFF-RENDER  : estimated here from images + stereo calibration + robot kinematics only.
 
 What the differentiable rendering is given (and nothing else):
-  * the rectified right AND left frames (right_rect-/left_rect-XXXX.png),
-  * the camera calibration: right-rect intrinsics, rect_T_cam_raw, and the stereo
-    projection matrices (calibration_variants.json meta.stereo_rectification),
+  * the rectified reference AND other frames (<camera>_rect-XXXX.png),
+  * the camera calibration: the stereo rectification (calibration_variants.json
+    meta.stereo_rectification: per-camera K, R, P) -- the reference camera's rectified
+    intrinsics P[:3,:3] and rect_T_cam_raw = its R,
+  * the setup-joint / ECM kinematics (records' kinematic_chain.ecm_tip_T_gripper and the
+    nominal meta.cam_T_ecm_tip) -- the dVRK's own, uncalibrated camera <- PSM chain
+    (--init kinematic_stereo, the default; --init stereo_box does without it),
   * the CAD model (joint.stl), and
   * the PSM kinematics (base_T_gripper / base_T_shaft_end) -- the same robot data the
     marker-based hand-eye calibration consumes; a camera<-base calibration cannot be
@@ -24,26 +28,34 @@ It never sees cam_T_* / cam_raw_T_* (they bake in the marker calibration), any
 cam_T_base variant, or any annotation. load_reference_calibrations() -- the only
 reader of those -- is called after the fit, for scoring.
 
-Pipeline:
-  1. TOOL BOX (stereo, per frame): SGBM disparity with the right image as reference
-     (this rig's rectified pair is mirrored relative to OpenCV's left/right convention),
-     left-right consistency check, a RANSAC plane for the board (disparity is affine in
-     (x, y) for a plane), "near" = clearly in front of it. Near + metallic (low-saturation,
-     bright) blobs are cut to the pixels within TIP_LEN_MM of their tip end -- the point
-     farthest from where the blob meets the image border (the shaft enters from the
-     border, the tip doesn't), or for a blob clear of the border the end of its long axis
-     farther from it -- and the largest is the tip; frames whose tip depth disagrees with
-     the other frames re-pick among their candidates.
-  2. MASK: GrabCut initialised with that box, kept within the near region.
-  3. INIT: PnP (RANSAC, SQPnP) of the mask centroids vs the clevis centres from the
-     kinematics -- a coarse calibration from images + kinematics alone.
+Reference camera (--camera, default left): the camera whose rectified image is analysed and
+in whose raw optical frame cam_raw_T_base is expressed. A dataset records the camera its
+hand-eye calibration was solved against (meta.reference_camera; datasets without it used the
+right camera). When --camera differs from it, its reference calibrations are carried into the
+chosen camera's frame through the stereo calibration (rectified cameras differ only by the
+baseline along x) -- for scoring only; the fit never sees them.
+
+Pipeline (defaults: --init kinematic_stereo --mask sam2 --mask-schedule frozen):
+  1. SETUP-JOINT CALIBRATION: cam_T_ecm_tip @ ecm_tip_T_gripper @ inv(base_T_gripper),
+     averaged over the training frames -- typically 10-20 mm / 5-10 deg off.
+  2. STEREO-KINEMATIC REGISTRATION: one rigid correction of (1), shared by all frames,
+     about the tool pivot. Score (two-sided): CAD points placed by the kinematics whose
+     predicted disparity matches the SGBM disparity, minus free-space probes just outside
+     the projected clevis hull that the stereo sees as occupied at that depth (stops the
+     model sliding along the shaft onto the sleeve). Random search + local refinement,
+     seeded (deterministic).
+  3. INITIAL MASKS: SAM 2 (sam2_masks.py, run in the sam2 conda env) prompted by the box of
+     the clevis rendered at (2) + its projected centre; falls back to GrabCut seeded from
+     the render, then to the rendered silhouette, so the run always continues.
+     (--init stereo_box: the previous stereo tool box -> GrabCut -> PnP initialisation.)
   4. DIFF-RENDER: hand_eye_dr_refine.py's joint fit (one shared 6-DoF correction over
-     all frames, same renderer/edge LUT/stages). After the first pass the masks are
-     re-seeded with that script's GrabCut at the CURRENT DR estimate (clipped to the
-     box), and the jaw/shaft/prong ignore zones always come from the current estimate.
-     Low-IoU frames are dropped and the fit redone.
-  5. EVAL on HELD-OUT frames: steps 1-4 see only the first --train-frac of the frames
-     (by frame order, default 75%); the rest are never opened before the calibration is
+     all frames, same renderer/edge LUT/stages), --mask-passes passes. --mask-schedule
+     frozen keeps the initial masks as the target (default); gated re-seeds them in
+     passes 2-3 only when the new mask agrees with the initial one (IoU >= 0.5); reseed
+     re-seeds after every pass (the old behaviour). The jaw/shaft/prong ignore zones
+     always come from the current estimate. Low-IoU frames are dropped and the fit redone.
+  5. EVAL on HELD-OUT frames: steps 1-4 see only the frames before the last --test-frames
+     (by frame order, default 5: 20 frames -> fit on 15, 25 -> fit on 20); those are never opened before the calibration is
      final. On each held-out frame every calibration is applied to that frame's
      kinematics (rect · cam_raw_T_base · base_T_clevis) and compared with the ground
      truth applied the same way -- translation error (clevis origin, mm), rotation
@@ -73,6 +85,7 @@ or foundationpose; both have PyTorch3D + CUDA.
 """
 
 import os, re, io, json, math, time, struct, hashlib, tempfile, textwrap, datetime, contextlib
+import subprocess
 _T_SCRIPT0 = time.time()     # one-time start-up (imports, CUDA, mesh, renderer) is reported separately
 import argparse
 import numpy as np
@@ -103,21 +116,20 @@ from evaluate import Evaluator, project as sr_project   # SurgRIPE's metric code
 
 
 # ─────────────────────────── CONFIG ───────────────────────────────────────────
+HERE          = os.path.dirname(os.path.abspath(__file__))
 HAND_EYE_ROOT = "/home/aseshad4/hand_eye_collection_scripts/gt_hand_eye_dataset"
 MODEL_ROOT    = "/home/aseshad4/TEST"                  # joint.stl + joint.npy
 EVAL_DIR      = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Eval_Results_DiffRender_HandEye")
 
 GT_JSON       = "gripper_ground_truth.json"
 VARIANTS_JSON = "calibration_variants.json"
-IMAGE_FIELD   = "right_rect_image"
-LEFT_FIELD    = "left_rect_image"
-K_FIELD       = "camera_matrix_right_rect"
+DEFAULT_CAMERA = "left"                              # reference camera (see the docstring)
 OUT_SUBDIR    = "hand_eye_diff_render_comparison"
 SEG_PDF_NAME  = "mask_vs_segmentation_eval.pdf"     # standalone report in gt_segmentation_eval.py format
 HAND_SEG_SUBDIR = "hand_segmentation"                 # hand-drawn clevis masks (gt_segmentation_eval.py format)
-# The ONLY per-record fields the calibration may read. cam_T_* / cam_raw_T_* are absent on purpose.
-ALLOWED_FIELDS = ("frame_index", IMAGE_FIELD, LEFT_FIELD, K_FIELD, "rect_T_cam_raw",
-                  "base_T_gripper", "base_T_shaft_end")
+# The ONLY per-record fields the calibration may read. cam_T_* / cam_raw_T_* are absent on purpose. The camera
+# calibration (intrinsics, rectification) comes from calibration_variants.json meta.stereo_rectification.
+ALLOWED_FIELDS = ("frame_index", "left_rect_image", "right_rect_image", "base_T_gripper", "base_T_shaft_end")
 
 # ── Renderer (same values as hand_eye_dr_refine.py / hand_eye_diff_render_test.py) ──
 RENDER_SIZE     = 192
@@ -168,10 +180,32 @@ METAL_MIN_VAL   = 90
 BOX_MARGIN      = 0.2     # of the blob's larger side
 TIP_LEN_MM      = 14.0    # the box covers the blob's pixels within this distance of its tip end (jaws + clevis)
 BOX_CLIP_PX     = 40      # estimate-seeded masks are kept within the box grown by this
+GC_BOX_BG_PX    = 60      # ... applied inside GrabCut: window = that region + this definite-background band
 DEPTH_AGREE     = 0.25    # a frame's tip blob may differ from the median tip disparity by this fraction
 
-# ── Init ──────────────────────────────────────────────────────────────────────
+# ── Init: setup-joint calibration + stereo-kinematic registration (default) ────
+REG_GRID_COARSE = (40.0, 5.0)  # registration: translation grid (half-width, step) mm about the setup-joint calibration
+REG_GRID_FINE   = (5.0, 1.0)   # ... then a fine grid about the coarse optimum
+REG_TRANS_MAX_MM = 150.0       # ... the coarse grid recentres while its optimum is on the edge, up to this far
+REG_PTS       = 300       # CAD points scored per frame
+REG_DISP_TOL  = (3.0, 0.10)   # disparity agreement: |measured - predicted| < max(px, frac x predicted); 10 %: stereo
+                              # reads the tool 3-6 % closer than the kinematics on every capture (run1.1-1.4)
+REG_SHAFT_W   = 1.0       # weight of the shaft-surface agreement term
+REG_SHAFT_LEN_MM = 60.0   # ... shaft scored out to this far from the pitch pin
+REG_FREE_LAMBDA    = 1.0     # weight of the free-space term (probes outside the clevis hull seen occupied)
+REG_PROBE_EXPAND   = 0.3     # probes = projected clevis hull vertices pushed out by this fraction from its centre
+REG_ZONE_PAD       = 1.3     # ... probes inside the projected shaft cylinder (radius x this) are not counted
+REG_JAW_ZONE_HALF_W_MM = 4.0 # ... nor inside the projected jaw fan (this half-width, JAW_LEN_MM + extra long)
+REG_JAW_ZONE_EXTRA_MM  = 3.0
+SAM2_BOX_PAD  = 0.15      # SAM prompt box = clevis silhouette bbox at the registration grown by this
+GATE_IOU      = 0.5       # --mask-schedule gated: a re-seeded mask is accepted only above this IoU with the first
+GATE_ROUNDS   = 2         # ... and only in passes 2..GATE_ROUNDS+1
+
+# ── Init: legacy stereo tool box -> PnP (--init stereo_box) ───────────────────
 PNP_RANSAC_PX = 150.0     # mask centroid vs clevis centre differ by up to ~80px (jaws / ring in the mask)
+PNP_MAX_AREA_RATIO = 5.0  # a PnP pose whose clevis renders > this x the mask area (median) is implausible (the
+                          # mask holds jaws + ring + shaft, so the true ratio is < 1; paper capture: 0.4 at GT,
+                          # 1.9 at its PnP init)
 
 # ── Optimizer (as hand_eye_dr_refine.py) ──────────────────────────────────────
 AREA_W     = 5e3
@@ -186,6 +220,9 @@ SHARED_STAGES = [
     ("mse_iou",  90,   0.03,  0.001,  0,        False,  True),
 ]
 OUTLIER_IOU      = 0.5
+HEALTH_MIN_FIT_IOU = 0.85   # health check (no GT): DR's final fit to its own frozen masks; 0.93 on good runs, 0.79 when
+                            # the masks were on the silver sleeve (run1.4 before the deterministic registration)
+HEALTH_MIN_INLIER_FRAC = 0.7
 OUTLIER_IOU_DROP = 0.15
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -194,12 +231,41 @@ OUTLIER_IOU_DROP = 0.15
 parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 parser.add_argument("--hand-eye-root", type=str, default=HAND_EYE_ROOT,
                     help="Dataset directory (gripper_ground_truth.json + calibration_variants.json + *_rect-*.png)")
+parser.add_argument("--camera", choices=("left", "right"), default=DEFAULT_CAMERA,
+                    help="Reference camera: its rectified image is analysed and cam_raw_T_base is in its raw frame "
+                         f"(default: {DEFAULT_CAMERA})")
+parser.add_argument("--init", choices=("kinematic_stereo", "stereo_box"), default="kinematic_stereo",
+                    help="initial calibration: setup-joint kinematics corrected by stereo-kinematic registration "
+                         "(default), or the legacy stereo tool box -> GrabCut -> PnP")
+parser.add_argument("--init-from", type=str, default=None,
+                    help="start from an external initial calibration + masks instead of --init/--mask: a directory with "
+                         "init.json {method, cam_T_base_init (4x4, m), mask_source, runtime_s, registration} and "
+                         "mask-XXXX.png per frame (written by hand_eye_diff_render_method.py --report). The DR passes, "
+                         "evaluation and report are unchanged.")
+parser.add_argument("--report-name", type=str, default=None,
+                    help="file stem of the report PDF/JSON (default eval_<dataset>_markerless_dr_comparison[_<camera>]); "
+                         "the standalone mask-vs-segmentation PDF becomes <stem>_mask_vs_segmentation.pdf")
+parser.add_argument("--mask", choices=("sam2", "grabcut"), default="sam2",
+                    help="kinematic_stereo masks: SAM 2 prompted from the registration (default; falls back to "
+                         "GrabCut, then the rendered silhouette, if SAM 2 is unavailable) or seeded GrabCut")
+parser.add_argument("--mask-schedule", choices=("frozen", "gated", "reseed"), default="frozen",
+                    help="frozen (default): the first masks are the target of every DR pass (only the jaw/shaft "
+                         "ignore zones follow the estimate); gated: re-seeded masks accepted only if they overlap "
+                         "the first ones; reseed: the old loop, masks re-made from the estimate every pass")
+parser.add_argument("--sam2-python", default=os.path.expanduser("~/miniconda3/envs/sam2/bin/python"))
+parser.add_argument("--sam2-checkpoint", default=os.path.expanduser("~/sam2_checkpoints/sam2.1_hiera_small.pt"))
+parser.add_argument("--sam2-config", default="configs/sam2.1/sam2.1_hiera_s.yaml")
+parser.add_argument("--reg-appearance", choices=("metal", "none"), default="none",
+                    help="registration score: stereo depth agreement alone (default; robust across run1-4/1.1-1.3) or "
+                         "weighted by the pixel looking metallic (fails where the background has bright grey parts)")
 parser.add_argument("--model-root", type=str, default=MODEL_ROOT, help="Directory holding joint.stl + joint.npy")
 parser.add_argument("--eval-dir", type=str, default=EVAL_DIR, help="Where the PDF / JSON go")
 parser.add_argument("--out-dir", type=str, default=None, help=f"Intermediate outputs (default: <root>/{OUT_SUBDIR})")
-parser.add_argument("--train-frac", type=float, default=0.75,
-                    help="Fraction of the frames (in frame order) the calibration is fit on; the rest are held out "
-                         "and are the only frames evaluated")
+parser.add_argument("--test-frames", type=int, default=5,
+                    help="the LAST this many frames (frame order) are held out and are the only frames evaluated; the "
+                         "calibration is fit on all the frames before them (20 frames -> 15 + 5, 25 -> 20 + 5)")
+parser.add_argument("--train-frac", type=float, default=None,
+                    help="instead of --test-frames: fit on this fraction of the frames (in frame order), hold out the rest")
 parser.add_argument("--exclude", type=int, nargs="*", default=[], help="frame_index values to leave out")
 parser.add_argument("--mask-passes", type=int, default=4,
                     help="Fit rounds; round 1 uses the stereo-box masks, later rounds re-seed from the DR estimate")
@@ -228,12 +294,21 @@ args = parser.parse_args()
 
 ROOT    = args.hand_eye_root
 DATASET = os.path.basename(os.path.normpath(ROOT))
-OUT_DIR = args.out_dir or os.path.join(ROOT, OUT_SUBDIR)
+CAMERA  = args.camera
+OTHER   = "right" if CAMERA == "left" else "left"
+with open(os.path.join(ROOT, "calibration_variants.json")) as _fh:
+    _meta0 = json.load(_fh)["meta"]
+DATASET_CAMERA = _meta0.get("reference_camera", "right")   # camera the dataset's hand-eye calibration is against
+del _meta0
+# Outputs of a run in a camera other than the dataset's own get a suffix, so they never overwrite the native run's.
+CAM_SUFFIX = "" if CAMERA == DATASET_CAMERA else f"_{CAMERA}"
+OUT_DIR = args.out_dir or os.path.join(ROOT, OUT_SUBDIR + CAM_SUFFIX)
 for sub in ("", "masks", "overlays", "debug"):
     os.makedirs(os.path.join(OUT_DIR, sub), exist_ok=True)
 os.makedirs(args.eval_dir, exist_ok=True)
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+print(f"Reference camera: {CAMERA} (dataset recorded against: {DATASET_CAMERA})")
 print(f"Hand-eye data → {ROOT}\nOutput        → {OUT_DIR}\nEval          → {args.eval_dir}\nDevice        → {device}")
 
 
@@ -301,6 +376,26 @@ with open(os.path.join(ROOT, GT_JSON)) as f:
                 for r in sorted(json.load(f), key=lambda r: int(r["frame_index"]))]
 with open(os.path.join(ROOT, VARIANTS_JSON)) as f:
     _stereo = json.load(f)["meta"]["stereo_rectification"]   # camera calibration only
+_P = {c: np.array(_stereo[c]["P"], dtype=np.float64) for c in ("left", "right")}
+_R = {c: np.array(_stereo[c]["R"], dtype=np.float64) for c in ("left", "right")}
+
+
+def rect_T_raw(cam) -> np.ndarray:
+    """cam's raw optical frame -> its stereo-rectified frame (rotation only), mm."""
+    T = np.eye(4)
+    T[:3, :3] = _R[cam]
+    return T
+
+
+def raw_T_raw(cam_to, cam_from) -> np.ndarray:
+    """cam_from raw frame -> cam_to raw frame (mm). The rectified cameras share their orientation and differ only
+    along x: a point at X in the frame of the camera with P[0,3] = 0 is at X + P[0,3]/fx in camera c's."""
+    S = np.eye(4)
+    S[0, 3] = 1000.0 * (_P[cam_to][0, 3] - _P[cam_from][0, 3]) / _P[cam_to][0, 0]
+    return np.linalg.inv(rect_T_raw(cam_to)) @ S @ rect_T_raw(cam_from)
+
+
+_K_REF = _P[CAMERA][:3, :3].copy()
 
 frames = []
 for rec in _records:
@@ -310,14 +405,14 @@ for rec in _records:
     missing = [k for k in ALLOWED_FIELDS if k not in rec]
     if missing:
         raise SystemExit(f"frame {fid}: {GT_JSON} lacks {missing}")
-    paths = [os.path.join(ROOT, rec[IMAGE_FIELD]), os.path.join(ROOT, rec[LEFT_FIELD])]
+    paths = [os.path.join(ROOT, rec[f"{CAMERA}_rect_image"]), os.path.join(ROOT, rec[f"{OTHER}_rect_image"])]
     if not all(os.path.exists(p) for p in paths):
         print(f"  frame {fid}: rectified image(s) missing, skipped")
         continue
     frames.append(dict(
-        frame_id=fid, img_path=paths[0], left_path=paths[1],
-        K3=np.array(rec[K_FIELD], dtype=np.float64),
-        rect=to_mm(rec["rect_T_cam_raw"]),
+        frame_id=fid, img_path=paths[0], other_path=paths[1],       # reference / other rectified image
+        K3=_K_REF.copy(),
+        rect=rect_T_raw(CAMERA),
         B=to_mm(joint_model_pose(np.array(rec["base_T_shaft_end"]), np.array(rec["base_T_gripper"]))),  # base_T_clevis
         G=to_mm(rec["base_T_gripper"]),                                                                    # base_T_gripper
     ))
@@ -666,9 +761,15 @@ def valid_map(f, X) -> np.ndarray:
     return (1 - ign).astype(np.float32)
 
 
-def grabcut_mask(img, f, X) -> np.ndarray:
+def grabcut_mask(img, f, X, box=None) -> np.ndarray:
     """Silver-tool mask (uint8 0/1) from GrabCut seeded at the clevis/jaw/ring
     projected under calibration X.
+
+    With `box` (the frame's stereo tool box) the mask is kept within the box grown by BOX_CLIP_PX, as the method
+    specifies -- applied as a GrabCut constraint, not afterwards: the working window is capped at the box plus a
+    GC_BOX_BG_PX band, and the band is definite background. The result inside the box is what clipping gave; the
+    cost is bounded by the box size even when X is far off (an estimate near the lens projects a clevis covering
+    most of the image, which made GrabCut 15x slower and flooded the box).
 
     Features are (HSV saturation, HSV value, Lab b) rather than BGR: the metal
     is near-achromatic, the wood saturated and the tape strongly blue, which
@@ -689,6 +790,17 @@ def grabcut_mask(img, f, X) -> np.ndarray:
     m = int(GC_ROI_MM * ppm)
     x0, x1 = max(0, xs.min() - m), min(img_W, xs.max() + m + 1)
     y0, y1 = max(0, ys.min() - m), min(img_H, ys.max() + m + 1)
+    keep_box = None
+    if box is not None:
+        bx0, by0, bx1, by1 = box
+        kx0, ky0 = max(0, bx0 - BOX_CLIP_PX), max(0, by0 - BOX_CLIP_PX)        # what the clip keeps
+        kx1, ky1 = min(img_W, bx1 + BOX_CLIP_PX), min(img_H, by1 + BOX_CLIP_PX)
+        p = BOX_CLIP_PX + GC_BOX_BG_PX
+        x0, y0 = max(x0, bx0 - p, 0), max(y0, by0 - p, 0)
+        x1, y1 = min(x1, bx1 + p, img_W), min(y1, by1 + p, img_H)
+        if x1 - x0 < 8 or y1 - y0 < 8 or not seed[y0:y1, x0:x1].any():
+            return np.zeros((img_H, img_W), np.uint8)
+        keep_box = (kx0 - x0, ky0 - y0, kx1 - x0, ky1 - y0)
     sub = img[y0:y1, x0:x1]
     hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
     feat = cv2.GaussianBlur(np.dstack([hsv[..., 1], hsv[..., 2], cv2.cvtColor(sub, cv2.COLOR_BGR2LAB)[..., 2]]),
@@ -702,6 +814,10 @@ def grabcut_mask(img, f, X) -> np.ndarray:
     gc[dist > GC_BG_MM * ppm] = cv2.GC_BGD
     gc[(seed_roi > 0) & (feat[..., 0] <= GC_SEED_MAX_SAT)] = cv2.GC_PR_FGD
     gc[far] = cv2.GC_BGD
+    if keep_box is not None:                       # outside the kept box region: definite background
+        outside = np.ones(gc.shape, bool)
+        outside[max(0, keep_box[1]):keep_box[3], max(0, keep_box[0]):keep_box[2]] = False
+        gc[outside] = cv2.GC_BGD
     bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
     cv2.grabCut(feat, gc, None, bgd, fgd, GC_ITERS, cv2.GC_INIT_WITH_MASK)
     fg = ((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)).astype(np.uint8)
@@ -839,12 +955,14 @@ def calib_change(Xa, Xb, sel):
 
 
 # ── Stereo tool box (images + stereo calibration only) ────────────────────────
-# The right camera's P[0,3] = -fx·Tx. On this rig it is positive: a scene point sits further RIGHT in the
-# right image than in the left (x_right = x_left + d), the mirror of OpenCV's convention, so SGBM is run with
-# the right image as its reference ("left") image. The sign is read from the calibration, not assumed.
-_RIGHT_IS_LEFT = float(np.array(_stereo["right"]["P"])[0, 3]) > 0
-# Baseline (mm) from P[0,3] = -fx·Tx (metres): at disparity d a millimetre spans d / BASELINE_MM pixels.
-BASELINE_MM = 1000.0 * abs(float(np.array(_stereo["right"]["P"])[0, 3])) / float(np.array(_stereo["right"]["P"])[0, 0])
+# Camera c sees a point at u = fx·(X + P_c[0,3]/fx)/Z + cx, so the reference camera is physically the LEFT one of
+# the pair (a scene point sits further right in its image: x_other = x_ref - d) when the other camera's P[0,3] is
+# below its own. Then SGBM runs with the reference image as its "left" image; otherwise both are mirrored (the
+# old run1-run4 captures had the eyes swapped, so their "right" camera was physically left). Read from the
+# calibration, not assumed.
+_REF_IS_LEFT = float(_P[OTHER][0, 3] - _P[CAMERA][0, 3]) < 0
+# Baseline (mm) from the P[0,3] difference (fx·baseline, metres): at disparity d a millimetre spans d / BASELINE_MM px.
+BASELINE_MM = 1000.0 * abs(float(_P[OTHER][0, 3] - _P[CAMERA][0, 3])) / float(_P[CAMERA][0, 0])
 
 
 def _sgbm():
@@ -854,12 +972,13 @@ def _sgbm():
 
 
 def right_disparity(L, R) -> np.ndarray:
-    """Full-res-unit disparity (>0) for each right-image pixel at 1/STEREO_SCALE resolution, 0 where invalid
-    (SGBM failure, left-right inconsistency, or implausibly far)."""
+    """Full-res-unit disparity (>0) for each REFERENCE-image pixel (R = reference image, L = the other one; the
+    name predates the selectable reference camera) at 1/STEREO_SCALE resolution, 0 where invalid (SGBM failure,
+    left-right inconsistency, or implausibly far)."""
     s = STEREO_SCALE
     Ls, Rs = [cv2.resize(x, None, fx=1 / s, fy=1 / s, interpolation=cv2.INTER_AREA) for x in (L, R)]
     sg = _sgbm()
-    if _RIGHT_IS_LEFT:
+    if _REF_IS_LEFT:
         d_r = sg.compute(Rs, Ls).astype(np.float32) / 16                                  # right = reference
         d_l = cv2.flip(sg.compute(cv2.flip(Ls, 1), cv2.flip(Rs, 1)), 1).astype(np.float32) / 16
         sgn = -1
@@ -912,13 +1031,14 @@ def tip_candidates(L, R, debug=None):
             coef = np.linalg.solve(A[idx], dv[idx])
         except np.linalg.LinAlgError:
             continue
-        res = dv - A @ coef
+        pred = A @ coef
+        res = dv - pred
         inl = np.abs(res) < 3.0
         # The board is the BACKGROUND: points far behind a candidate plane rule it out. Without this, a washed-out
         # (texture-poor) board leaves the tool as the largest planar set, the "board" is fit to the tool, and
         # nothing counts as near (no tip in any frame). On a well-textured board nothing lies behind it, so the
         # pick is unchanged.
-        score = int(inl.sum()) - BEHIND_PENALTY * int((res < -BEHIND_MARGIN * np.abs(A @ coef)).sum())
+        score = int(inl.sum()) - BEHIND_PENALTY * int((res < -BEHIND_MARGIN * np.abs(pred)).sum())
         if best is None or score > best_score:
             best, best_score = inl, score
     coef = np.linalg.lstsq(A[best], dv[best], rcond=None)[0]
@@ -958,7 +1078,7 @@ def tip_candidates(L, R, debug=None):
     return sorted(out, key=lambda c: -c[0]), near_full
 
 
-def stereo_boxes(images, lefts, names=None):
+def stereo_boxes(images, others, names=None):
     """Largest candidate per frame, then re-pick in frames whose tip depth disagrees with the rest.
     Returns the boxes, each frame's near-the-camera map and each frame's stereo time (s). With `names`
     (one per image) the near map and the metallic-candidate map are saved to OUT_DIR/debug/ (not timed)."""
@@ -966,7 +1086,7 @@ def stereo_boxes(images, lefts, names=None):
     for i in tqdm(range(len(images)), desc="  stereo boxes", leave=False):
         t0 = time.perf_counter()
         dbg.append({} if names is not None else None)
-        res.append(tip_candidates(lefts[i], images[i], debug=dbg[-1]))
+        res.append(tip_candidates(others[i], images[i], debug=dbg[-1]))
         times.append(time.perf_counter() - t0)
     if names is not None:
         for nm, (_, near), dg in zip(names, res, dbg):
@@ -1033,11 +1153,75 @@ def pnp_init(sel, masks) -> np.ndarray:
         inl = inl.ravel()
         _, rv, tv = cv2.solvePnP(p3[inl], p2[inl], K3, None, flags=cv2.SOLVEPNP_SQPNP)
         inl = inl[:, None]
-    Xr = np.eye(4)
-    Xr[:3, :3] = cv2.Rodrigues(rv)[0]
-    Xr[:3, 3] = tv.ravel()
+    Xr = _pnp_matrix(rv, tv)
     print(f"PnP init: {len(inl)}/{len(sel)} frames as inliers")
+    why = _pnp_implausible(Xr, sel, masks, p3)
+    if why:
+        # Degenerate PnP (tool positions barely spread, so the centroid offsets dominate): SQPnP can return a
+        # solution with the tool at the lens. Still PnP on the same correspondences -- re-solve with OpenCV's other
+        # solvers, drop physically impossible solutions (behind the camera / wrong size), keep the lowest
+        # reprojection error. Only reached when the standard solution fails the check; otherwise unchanged.
+        print(f"PnP init: SQPnP solution implausible ({why}) -- trying the other PnP solvers")
+        Xr = _pnp_fallback(p3, p2, K3, sel, masks)
     return np.linalg.inv(RECT) @ Xr       # rect-frame result -> raw camera frame
+
+
+def _pnp_matrix(rv, tv) -> np.ndarray:
+    Xr = np.eye(4)
+    Xr[:3, :3] = cv2.Rodrigues(np.asarray(rv, np.float64))[0]
+    Xr[:3, 3] = np.asarray(tv, np.float64).ravel()
+    return Xr
+
+
+def _pnp_area_ratio(Xr, sel, masks) -> float:
+    """Median over frames of (clevis rendered under Xr) / (mask) area. The mask also covers jaws, ring and shaft,
+    so at the right pose this is < 1 (~0.4 on the paper's capture)."""
+    X = np.linalg.inv(RECT) @ Xr
+    return float(np.median([render_mask(X, i).sum() / max(1, int(np.count_nonzero(masks[i]))) for i in sel]))
+
+
+def _pnp_implausible(Xr, sel, masks, p3) -> str:
+    z = (Xr[:3, :3] @ p3.T + Xr[:3, 3:4])[2]
+    if (z <= 1.0).any():
+        return f"{int((z <= 1.0).sum())} clevis centre(s) behind the camera"
+    ratio = _pnp_area_ratio(Xr, sel, masks)
+    if ratio > PNP_MAX_AREA_RATIO:
+        return f"clevis renders {ratio:.1f}x the mask area, depth {z.min():.0f}-{z.max():.0f} mm"
+    return ""
+
+
+def _pnp_fallback(p3, p2, K3, sel, masks) -> np.ndarray:
+    cands = []
+
+    def add(name, fn):
+        try:
+            res = fn()
+            if res is not None and res[0]:
+                cands.append((name, _pnp_matrix(res[1], res[2])))
+        except cv2.error:
+            pass
+
+    add("SQPnP", lambda: cv2.solvePnP(p3, p2, K3, None, flags=cv2.SOLVEPNP_SQPNP))
+    add("EPnP", lambda: cv2.solvePnP(p3, p2, K3, None, flags=cv2.SOLVEPNP_EPNP))
+    add("iterative", lambda: cv2.solvePnP(p3, p2, K3, None, flags=cv2.SOLVEPNP_ITERATIVE))
+    for name, Xr in list(cands):
+        if name == "EPnP":       # LM refinement started from EPnP
+            add("EPnP+LM", lambda Xr=Xr: cv2.solvePnP(p3, p2, K3, None, cv2.Rodrigues(Xr[:3, :3])[0].copy(),
+                                                      Xr[:3, 3:4].copy(), True, cv2.SOLVEPNP_ITERATIVE))
+    best, rows = None, []
+    for name, Xr in cands:
+        rp = cv2.projectPoints(p3, cv2.Rodrigues(Xr[:3, :3])[0], Xr[:3, 3], K3, None)[0].reshape(-1, 2)
+        err = float(np.median(np.linalg.norm(rp - p2, axis=1)))
+        why = _pnp_implausible(Xr, sel, masks, p3)
+        rows.append(f"    {name:10s} reprojection {err:7.1f} px  {'rejected: ' + why if why else 'ok'}")
+        key = (bool(why), err)                      # plausible solutions first, then lowest reprojection error
+        if best is None or key < best[0]:
+            best = (key, name, Xr)
+    print("\n".join(rows))
+    if best is None:
+        raise SystemExit("PnP init: no PnP solver returned a pose")
+    print(f"PnP init: using {best[1]}" + (" (no plausible solution -- accuracy will suffer)" if best[0][0] else ""))
+    return best[2]
 
 
 def iou_full(a, b) -> float:
@@ -1050,10 +1234,283 @@ def render_mask(X, i) -> np.ndarray:
     return to_np(render_crisp_alpha_t(T[:3, :3], T[:3, 3], frames[i]["K3"]).cpu()) > 0.5
 
 
+# ── Setup-joint calibration + stereo-kinematic registration (images + stereo calibration + kinematics only) ──
+cv2.setRNGSeed(0)                 # OpenCV's RANSAC (legacy PnP) -- deterministic runs
+
+
+def suj_calibration(sel) -> np.ndarray:
+    """cam_raw_T_base from the dVRK's own (uncalibrated) camera <- PSM chain: cam_T_ecm_tip @ ecm_tip_T_gripper @
+    inv(base_T_gripper), averaged over `sel`. Reads ONLY calibration_variants.json's kinematic_chain.ecm_tip_T_gripper
+    and meta.cam_T_ecm_tip -- robot kinematics, no hand-eye calibration. The chain names no eye: it is taken as the
+    reference camera (the ~5 mm baseline is far below its error)."""
+    with open(os.path.join(ROOT, VARIANTS_JSON)) as fh:
+        V = json.load(fh)
+    cam_T_ecm_tip = np.array(V["meta"]["cam_T_ecm_tip"], dtype=np.float64)
+    chain = {int(r["frame_index"]): r["kinematic_chain"]["ecm_tip_T_gripper"] for r in V["records"]}
+    Xs = np.array([to_mm(cam_T_ecm_tip @ np.array(chain[frames[i]["frame_id"]], dtype=np.float64))
+                   @ np.linalg.inv(frames[i]["G"]) for i in sel])
+    X = np.eye(4)
+    X[:3, :3] = Rotation.from_matrix(Xs[:, :3, :3]).mean().as_matrix()
+    X[:3, 3] = Xs[:, :3, 3].mean(0)
+    return X
+
+
+_disp_cache, _metal_cache = {}, {}
+
+
+def stereo_maps(i):
+    """Half-res reference-pixel disparity (full-res units) and a soft metallic map of frame i."""
+    if i not in _disp_cache:
+        _disp_cache[i] = right_disparity(others[i], images[i])
+        h, w = _disp_cache[i].shape
+        hsv = cv2.cvtColor(cv2.resize(images[i], (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2HSV)
+        _metal_cache[i] = cv2.GaussianBlur(
+            ((hsv[..., 1] < METAL_MAX_SAT) & (hsv[..., 2] > METAL_MIN_VAL)).astype(np.float32), (5, 5), 0)
+    return _disp_cache[i], _metal_cache[i]
+
+
+def _reg_geometry(i):
+    """Base-frame geometry of frame i for the registration (all from the PSM kinematics): clevis CAD points, the
+    shaft's surface points + outward normals (pitch pin -> RCM), and the 3D points whose projected hulls are the
+    jaw fan and the shaft cylinder (free-space probes inside them are not counted -- the jaws / shaft are there)."""
+    if i in _reg_geo_cache:
+        return _reg_geo_cache[i]
+    B, Gr = frames[i]["B"], frames[i]["G"]
+    pin = B[:3, 3]
+    a = -pin / np.linalg.norm(pin)                                   # toward the RCM (PSM base origin)
+    e_p = B[:3, 0] - a * (B[:3, 0] @ a); e_p /= np.linalg.norm(e_p)
+    e3 = np.cross(a, e_p)
+    phi = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    nrm = np.cos(phi)[:, None] * e_p + np.sin(phi)[:, None] * e3
+    ss = np.linspace(SHAFT_S0_MM + 2.0, REG_SHAFT_LEN_MM, 12)
+    shaft = np.concatenate([pin + s * a + SHAFT_RADIUS_MM * nrm for s in ss])
+    zone_r = SHAFT_RADIUS_MM * REG_ZONE_PAD
+    shaft_zone = np.concatenate([pin + s * a + zone_r * nrm for s in (SHAFT_S0_MM, 10.0, 20.0, 40.0, 80.0, 150.0)])
+    o, gx, gy, gz = Gr[:3, 3], Gr[:3, 0], Gr[:3, 1], Gr[:3, 2]
+    th = np.radians(np.linspace(-JAW_HALF_ANGLE_DEG, JAW_HALF_ANGLE_DEG, 9))
+    jaw_zone = np.array([o + x * gx + r * (np.cos(t) * gz + np.sin(t) * gy)
+                         for x in (-REG_JAW_ZONE_HALF_W_MM, REG_JAW_ZONE_HALF_W_MM)
+                         for r in (0.0, JAW_LEN_MM + REG_JAW_ZONE_EXTRA_MM) for t in th])
+    _reg_geo_cache[i] = dict(clevis=B[:3, :3] @ _reg_pts.T + B[:3, 3:4], shaft=shaft.T,
+                             shaft_n=np.tile(nrm, (len(ss), 1)).T, zones=(jaw_zone.T, shaft_zone.T))
+    return _reg_geo_cache[i]
+
+
+_reg_geo_cache = {}
+_reg_pts = None
+
+
+def stereo_kinematic_registration(X0, sel, seed=0, appearance="none"):
+    """Where the clevis is, from stereo: a TRANSLATION correction of the setup-joint calibration X0, shared by all
+    frames, found by an exhaustive coarse-to-fine grid (deterministic -- no random sampling, `seed` is unused).
+
+    The rotation is kept from X0 (the setup-joint kinematics, ~2-10 deg off on run1.1-1.4): stereo scores every
+    orientation of the clevis about equally (a free 6-DoF search wandered 2-19 deg between seeds and, on run1.4, rotated
+    the clevis onto the silver sleeve), while it pins the position to ~1-4 mm. DR corrects the rotation afterwards.
+
+    Score of a candidate, averaged over frames (kinematics place the clevis and the shaft):
+      + fraction of clevis CAD points whose predicted disparity (fx * baseline / depth) matches the measured one
+        (tolerance REG_DISP_TOL: this rig's stereo reads the tool 3-6 % closer than the kinematics on every capture)
+      + REG_SHAFT_W x the same for the visible half of the shaft surface (out to REG_SHAFT_LEN_MM from the pitch pin)
+      - REG_FREE_LAMBDA x fraction of free-space probes (projected clevis hull pushed out REG_PROBE_EXPAND) that stereo
+        sees occupied at the clevis' depth; probes inside the projected jaw fan or shaft cylinder are not counted.
+    The grid recentres (same step) while the optimum sits on its edge, up to REG_TRANS_MAX_MM from X0."""
+    global _reg_pts
+    if _reg_pts is None:
+        _reg_pts = verts_np[np.random.default_rng(0).choice(len(verts_np), min(REG_PTS, len(verts_np)), replace=False)]
+    geos = [_reg_geometry(i) for i in sel]
+    maps = [stereo_maps(i) for i in sel]
+    K3, s_ = frames[0]["K3"], STEREO_SCALE
+    fb = float(K3[0, 0]) * BASELINE_MM
+    M0 = RECT @ X0
+    R0, t0 = M0[:3, :3], M0[:3, 3:4]
+    Rr = RECT[:3, :3]                         # a raw-frame translation tau moves rect-frame points by Rr @ tau
+    pre = [dict(clevis=R0 @ g["clevis"] + t0, shaft=R0 @ g["shaft"] + t0, shaft_n=R0 @ g["shaft_n"],
+                zones=[R0 @ z + t0 for z in g["zones"]]) for g in geos]
+    tol_px, tol_frac = REG_DISP_TOL
+
+    def proj(c):
+        z = c[2]
+        zz = np.where(z > 1.0, z, 1.0)
+        return (K3[0, 0] * c[0] / zz + K3[0, 2]) / s_, (K3[1, 1] * c[1] / zz + K3[1, 2]) / s_, z
+
+    def agree(d, met, c, weighted):
+        u, v, z = proj(c)
+        h, w = d.shape
+        ok = (z > 1.0) & (u >= 0) & (u < w - 1) & (v >= 0) & (v < h - 1)
+        if not ok.any():
+            return 0.0, ok, u, v, z
+        ui, vi = u[ok].astype(int), v[ok].astype(int)
+        dm, dp = d[vi, ui], fb / z[ok]
+        hit = (dm > 0) & (np.abs(dm - dp) < np.maximum(tol_px, tol_frac * dp))
+        wgt = (0.5 + 0.5 * met[vi, ui]) if weighted else 1.0
+        return float((hit * wgt).sum()) / len(z), ok, u, v, z
+
+    def frame_score(P, d, met, dt):
+        s, ok, u, v, z = agree(d, met, P["clevis"] + dt, appearance == "metal")
+        if REG_SHAFT_W > 0:
+            sp = P["shaft"] + dt
+            front = (P["shaft_n"] * sp).sum(0) < 0                # outward normal facing the camera
+            if front.any():
+                s += REG_SHAFT_W * agree(d, met, sp[:, front], False)[0]
+        if REG_FREE_LAMBDA > 0 and ok.sum() >= 3:
+            h, w = d.shape
+            uv = np.c_[u[ok], v[ok]].astype(np.float32)
+            hull = cv2.convexHull(uv, returnPoints=False).ravel()
+            cen = uv.mean(0)
+            pu = uv[hull] + (uv[hull] - cen) * REG_PROBE_EXPAND
+            pz = z[ok][hull]
+            keep = np.ones(len(pu), bool)
+            for zp in P["zones"]:
+                zc = zp + dt
+                zc = zc[:, zc[2] > 10.0]
+                if zc.shape[1] >= 3:
+                    zu, zv, _ = proj(zc)
+                    zh = cv2.convexHull(np.c_[zu, zv].astype(np.float32))
+                    keep &= np.array([cv2.pointPolygonTest(zh, (float(x), float(y)), False) < 0 for x, y in pu])
+            pu, pz = pu[keep], pz[keep]
+            inb = (pu[:, 0] >= 0) & (pu[:, 0] < w - 1) & (pu[:, 1] >= 0) & (pu[:, 1] < h - 1)
+            if inb.any():
+                pi = pu[inb].astype(int)
+                dmp, dpp = d[pi[:, 1], pi[:, 0]], fb / pz[inb]
+                occ = (dmp > 0) & (dmp > dpp - np.maximum(tol_px, tol_frac * dpp))
+                s -= REG_FREE_LAMBDA * float(occ.mean()) * float(ok.mean())
+        return s
+
+    def score(tau):
+        dt = (Rr @ tau)[:, None]
+        return sum(frame_score(P, d, met, dt) for P, (d, met) in zip(pre, maps)) / len(pre)
+
+    def grid(center, half, step):
+        ax = np.arange(-half, half + 1e-9, step)
+        best_s, best_t = -np.inf, center
+        for dx in ax:                                   # fixed visiting order: ties go to the first, deterministic
+            for dy in ax:
+                for dz in ax:
+                    t = center + np.array([dx, dy, dz])
+                    sc = score(t)
+                    if sc > best_s:
+                        best_s, best_t = sc, t
+        return best_s, best_t
+
+    s0 = score(np.zeros(3))
+    center, n_evals = np.zeros(3), 0
+    (half, step), (fhalf, fstep) = REG_GRID_COARSE, REG_GRID_FINE
+    while True:
+        best_s, best_t = grid(center, half, step)
+        n_evals += len(np.arange(-half, half + 1e-9, step)) ** 3
+        on_edge = np.abs(best_t - center).max() >= half - 1e-6
+        if not on_edge or np.linalg.norm(best_t) + step > REG_TRANS_MAX_MM:
+            break
+        center = best_t                                 # optimum on the edge: recentre the coarse grid there
+    best_s, best_t = grid(best_t, fhalf, fstep)
+    D = correction_matrix(np.eye(3), np.zeros(3), best_t)
+    return D @ X0, dict(score_start=float(s0), score_best=float(best_s), appearance=appearance, correction_deg=0.0,
+                        correction_mm=float(np.linalg.norm(best_t)), correction_xyz_mm=best_t.tolist(),
+                        method="translation grid (deterministic), setup-joint rotation kept",
+                        grid_coarse=list(REG_GRID_COARSE), grid_fine=list(REG_GRID_FINE),
+                        recentred=bool(np.linalg.norm(center) > 0), optimum_on_edge=bool(on_edge))
+
+
+# ── SAM 2 masks (sam2_masks.py in the sam2 env; the prompt selects the object, SAM draws the boundary) ─────────
+def sam2_prompt(X, i, pad=SAM2_BOX_PAD):
+    """Box of the clevis silhouette rendered under X (grown by pad, clipped to the image) + the projected clevis
+    centre as a positive point when it is inside. None when the silhouette is off-image."""
+    sil = render_mask(X, i)
+    if not sil.any():
+        return None
+    ys, xs = np.nonzero(sil)
+    x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+    p = pad * max(x1 - x0, y1 - y0)
+    box = [float(max(0, x0 - p)), float(max(0, y0 - p)), float(min(img_W - 1, x1 + p)), float(min(img_H - 1, y1 + p))]
+    T = frame_poses_np(X, frames[i])[0]
+    c = T[:3, :3] @ SPHERE_C_NP + T[:3, 3]
+    uv = frames[i]["K3"] @ c
+    uv = uv[:2] / uv[2]
+    pos = [[float(uv[0]), float(uv[1])]] if c[2] > 0 and 0 <= uv[0] < img_W and 0 <= uv[1] < img_H else []
+    return dict(box=box, pos=pos, neg=[])
+
+
+_sam2_calls = [0]
+
+
+def run_sam2_prompts(prompts, sel, tag, mode="image", work_dir=None):
+    """{frame index: uint8 0/1 mask} from SAM 2 for the frames in `sel` with a prompt (subprocess in the sam2 env)."""
+    jobs = [dict(id=int(frames[i]["frame_id"]), image=os.path.abspath(frames[i]["img_path"]), prompt=True,
+                 **prompts[i]) for i in sel if prompts.get(i) is not None]
+    if not jobs:
+        raise RuntimeError("no frame has a SAM prompt (prompting pose off-image everywhere)")
+    if not os.path.exists(args.sam2_python):
+        raise RuntimeError(f"SAM 2 env not found ({args.sam2_python})")
+    _sam2_calls[0] += 1
+    d = os.path.join(work_dir or OUT_DIR, "sam2", f"{tag}_{_sam2_calls[0]:02d}")
+    os.makedirs(d, exist_ok=True)
+    job_path = os.path.join(d, "job.json")
+    with open(job_path, "w") as fh:
+        json.dump(dict(checkpoint=args.sam2_checkpoint, config=args.sam2_config, mode=mode, frames=jobs), fh)
+    r = subprocess.run([args.sam2_python, os.path.join(HERE, "sam2_masks.py"), "--job", job_path, "--out", d],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        last = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}"
+        raise RuntimeError(f"sam2_masks.py failed: {last}")
+    by_fid = {frames[i]["frame_id"]: i for i in sel}
+    out = {}
+    for j in jobs:
+        m = cv2.imread(os.path.join(d, f"mask-{j['id']:04d}.png"), cv2.IMREAD_GRAYSCALE)
+        if m is not None and m.any():
+            out[by_fid[j["id"]]] = (m > 127).astype(np.uint8)
+    return out
+
+
+def run_sam2(X, sel, tag, **kw):
+    return run_sam2_prompts({i: sam2_prompt(X, i) for i in sel}, sel, tag, **kw)
+
+
+def mask_box(m, pad_frac=0.25):
+    ys, xs = np.nonzero(m)
+    x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+    p = int(pad_frac * max(x1 - x0, y1 - y0))
+    return [int(max(0, x0 - p)), int(max(0, y0 - p)), int(min(img_W, x1 + p)), int(min(img_H, y1 + p))]
+
+
+def mask_iou(a, b) -> float:
+    a, b = a > 0, b > 0
+    u = (a | b).sum()
+    return float((a & b).sum() / u) if u else 0.0
+
+
+def initial_masks(X, sel, kind="sam2"):
+    """First (target) masks from calibration X: SAM 2, falling back to estimate-seeded GrabCut, then to the clevis
+    silhouette rendered at X -- so the run always has a target. Returns ({i: mask}, source, note)."""
+    note = ""
+    if kind == "sam2":
+        try:
+            m = run_sam2(X, sel, "initial")
+            if len(m) >= 3:
+                return m, "sam2", note
+            note = f"SAM 2 gave only {len(m)} masks"
+        except RuntimeError as e:
+            note = str(e)
+        print(f"  initial masks: {note} -- falling back to estimate-seeded GrabCut")
+    m = {}
+    for i in sel:
+        try:
+            g = grabcut_mask(images[i], frames[i], X)
+        except cv2.error:
+            g = None
+        if g is not None and g.any():
+            m[i] = g
+    if len(m) >= 3:
+        return m, "grabcut", note
+    print("  initial masks: GrabCut failed too -- using the clevis silhouette rendered at the registration")
+    return {i: render_mask(X, i).astype(np.uint8) for i in sel if render_mask(X, i).any()}, "render", note
+
+
 # ══ Main: markerless calibration ══════════════════════════════════════════════
 ALL = list(range(N))
 # Train / held-out split by frame order. The calibration pipeline below only ever touches TRAIN frames.
-n_train = min(N - 1, max(3, int(round(args.train_frac * N))))
+n_train = min(N - 1, max(3, int(round(args.train_frac * N)) if args.train_frac is not None else N - args.test_frames))
+SPLIT_TXT = (f"first {args.train_frac:.0%}" if args.train_frac is not None else f"all but the last {N - n_train}")
 TRAIN, TEST = ALL[:n_train], ALL[n_train:]
 startup_s = time.time() - _T_SCRIPT0
 t_start = time.time()
@@ -1063,14 +1520,14 @@ t_start = time.time()
 rt_img = {i: dict(load_s=0.0, stereo_box_s=0.0, mask_s=0.0) for i in TRAIN}
 rt_joint = dict(edge_lut_s=0.0, pnp_init_s=0.0, dr_passes_s=[], outlier_check_s=0.0, refit_s=0.0)
 images = [None] * N
-lefts = {}
+others = {}
 for i in TRAIN:
     t0 = time.perf_counter()
-    images[i], lefts[i] = cv2.imread(frames[i]["img_path"]), cv2.imread(frames[i]["left_path"])
+    images[i], others[i] = cv2.imread(frames[i]["img_path"]), cv2.imread(frames[i]["other_path"])
     rt_img[i]["load_s"] = time.perf_counter() - t0
 print(f"Split: fit on frames {[frames[i]['frame_id'] for i in TRAIN]}, "
       f"held out {[frames[i]['frame_id'] for i in TEST]}")
-stem = f"eval_{DATASET}_markerless_dr_comparison"
+stem = args.report_name or f"eval_{DATASET}_markerless_dr_comparison{CAM_SUFFIX}"
 pdf_path = os.path.join(args.eval_dir, stem + ".pdf")
 json_path = os.path.join(args.eval_dir, stem + ".json")
 
@@ -1092,6 +1549,9 @@ if args.reuse_fit:
     args.mask_passes = prev["mask_passes"]
     masks = None
     fit_runtime = prev.get("fit_runtime_s")
+    init_method = prev.get("init_method", "stereo_box")
+    mask_source, mask_note = prev.get("mask_source", "stereo_box_grabcut"), prev.get("mask_note", "")
+    reg_info, args.mask_schedule = prev.get("registration"), prev.get("mask_schedule", "reseed")
     runtime = prev.get("runtime")
     if runtime is None and args.runtime_from:
         # The reused fit predates run-time logging: take the per-image breakdown from another (timed) run of the
@@ -1104,44 +1564,119 @@ if args.reuse_fit:
                                                      generated=other["generated"]))
     # 'generated' is rewritten by every rebuild; the fit's own date is carried in 'generated_fit'
     fit_generated = prev.get("generated_fit") or prev["generated"]
+    fit_valid_iou = (prev.get("health") or {}).get("fit_valid_iou")
     print(f"Reusing the diff-render result of {fit_generated} ({json_path})")
 else:
     t0 = time.perf_counter()
     lut = edge_profile_table(frames[0]["K3"])
     rt_joint["edge_lut_s"] = time.perf_counter() - t0
-    boxes, nears = [None] * N, [None] * N
-    for i, b, nr, ts in zip(TRAIN, *stereo_boxes([images[i] for i in TRAIN], [lefts[i] for i in TRAIN],
-                                                 names=[f"{frames[i]['frame_id']:04d}" for i in TRAIN])):
-        boxes[i], nears[i] = b, nr
-        rt_img[i]["stereo_box_s"] = ts
-    for i in TRAIN:
-        if boxes[i] is None:
-            print(f"  frame {frames[i]['frame_id']}: no tool tip found -- left out")
-    USE = [i for i in TRAIN if boxes[i] is not None]
-    if len(USE) < 3:
-        raise SystemExit("tool tip found in fewer than 3 training frames")
-    box_masks = [None] * N
-    for i in USE:
+    reg_info, mask_source, mask_note = None, "stereo_box_grabcut", ""
+    init_method = args.init
+    if args.init_from:
+        # an external start (hand_eye_diff_render_method.py): its calibration + masks; no image is re-analysed here
+        with open(os.path.join(args.init_from, "init.json")) as fh:
+            ext = json.load(fh)
+        init_method = f"external:{ext['method']}"
+        mask_source, reg_info = ext.get("mask_source", "external"), ext.get("registration")
+        mask_note = f"initial calibration + masks from {ext['method']} ({args.init_from})"
+        X_init = to_mm(ext["cam_T_base_init"])
+        rt_joint["pnp_init_s"] = float(ext.get("runtime_s") or 0.0)
+        first = {}
+        for i in TRAIN:
+            m = cv2.imread(os.path.join(args.init_from, f"mask-{frames[i]['frame_id']:04d}.png"), cv2.IMREAD_GRAYSCALE)
+            if m is not None and m.any():
+                first[i] = (m > 127).astype(np.uint8)
+        USE = sorted(first)
+        if len(USE) < 3:
+            raise SystemExit(f"{args.init_from}: only {len(USE)} training frame(s) have a mask")
+        print(f"Initial calibration + masks: {ext['method']} ({len(USE)}/{len(TRAIN)} training frames have a mask)")
+        boxes = [mask_box(first[i]) if i in first else None for i in range(N)]
+        nears = [None] * N
+        box_masks = [first.get(i) for i in range(N)]
+    elif args.init == "kinematic_stereo":
+        # 1. setup-joint calibration, 2. stereo-kinematic registration, 3. SAM 2 masks prompted from it
+        X_suj = suj_calibration(TRAIN)
+        for i in TRAIN:
+            t0 = time.perf_counter()
+            stereo_maps(i)                                       # the per-image stereo step
+            rt_img[i]["stereo_box_s"] = time.perf_counter() - t0
         t0 = time.perf_counter()
-        box_masks[i] = box_grabcut(images[i], boxes[i], nears[i])
-        rt_img[i]["mask_s"] += time.perf_counter() - t0
-    USE = [i for i in USE if box_masks[i].sum() > 0]
-    if len(USE) < 4:
-        raise SystemExit(f"only {len(USE)} training frame(s) got a tool mask from the stereo box (PnP needs 4): "
-                         f"see the near-/metallic-/box_mask-*.png maps in {os.path.join(OUT_DIR, 'debug')}")
+        X_init, reg_info = stereo_kinematic_registration(X_suj, TRAIN, appearance=args.reg_appearance)
+        rt_joint["pnp_init_s"] = time.perf_counter() - t0
+        print(f"Initial calibration: setup-joint kinematics corrected by stereo-kinematic registration "
+              f"({reg_info['correction_deg']:.1f} deg / {reg_info['correction_mm']:.1f} mm, score "
+              f"{reg_info['score_start']:.3f} -> {reg_info['score_best']:.3f})")
+        t0 = time.perf_counter()
+        first, mask_source, mask_note = initial_masks(X_init, TRAIN, args.mask)
+        share = (time.perf_counter() - t0) / len(TRAIN)
+        for i in TRAIN:
+            rt_img[i]["mask_s"] += share
+        USE = sorted(first)
+        if len(USE) < 3:
+            raise SystemExit(f"only {len(USE)} training frame(s) got an initial mask")
+        print(f"Initial masks ({mask_source}): {len(USE)}/{len(TRAIN)} frames")
+        boxes = [mask_box(first[i]) if i in first else None for i in range(N)]
+        nears = [None] * N
+        box_masks = [first.get(i) for i in range(N)]
+    else:
+        boxes, nears = [None] * N, [None] * N
+        for i, b, nr, ts in zip(TRAIN, *stereo_boxes([images[i] for i in TRAIN], [others[i] for i in TRAIN],
+                                                     names=[f"{frames[i]['frame_id']:04d}" for i in TRAIN])):
+            boxes[i], nears[i] = b, nr
+            rt_img[i]["stereo_box_s"] = ts
+        for i in TRAIN:
+            if boxes[i] is None:
+                print(f"  frame {frames[i]['frame_id']}: no tool tip found -- left out")
+        USE = [i for i in TRAIN if boxes[i] is not None]
+        if len(USE) < 3:
+            raise SystemExit("tool tip found in fewer than 3 training frames")
+        box_masks = [None] * N
+        for i in USE:
+            t0 = time.perf_counter()
+            box_masks[i] = box_grabcut(images[i], boxes[i], nears[i])
+            rt_img[i]["mask_s"] += time.perf_counter() - t0
+        USE = [i for i in USE if box_masks[i].sum() > 0]
+        if len(USE) < 4:
+            raise SystemExit(f"only {len(USE)} training frame(s) got a tool mask from the stereo box (PnP needs 4): "
+                             f"see the near-/metallic-/box_mask-*.png maps in {os.path.join(OUT_DIR, 'debug')}")
 
-    t0 = time.perf_counter()
-    X_init = pnp_init(USE, box_masks)
-    rt_joint["pnp_init_s"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        X_init = pnp_init(USE, box_masks)
+        rt_joint["pnp_init_s"] = time.perf_counter() - t0
     X = X_init.copy()
     masks = box_masks
+    first_masks = list(box_masks)       # the target: frozen (default) -- only the ignore zones follow the estimate
     for pas in range(args.mask_passes):
-        if pas > 0:
-            masks = [None] * N
-            for i in tqdm(USE, desc="  GrabCut masks", leave=False):
-                t0 = time.perf_counter()
-                masks[i] = grabcut_mask(images[i], frames[i], X) * box_region(boxes[i], BOX_CLIP_PX)
-                rt_img[i]["mask_s"] += time.perf_counter() - t0
+        if pas > 0 and (args.mask_schedule == "reseed" or (args.mask_schedule == "gated" and pas <= GATE_ROUNDS)):
+            prev_masks, masks, kept = masks, [None] * N, []
+            t0 = time.perf_counter()
+            new = {}
+            if mask_source == "sam2":
+                try:
+                    new = run_sam2(X, USE, f"pass{pas + 1}")
+                except RuntimeError as e:
+                    print(f"  pass {pas + 1}: SAM 2 re-seeding failed ({e})")
+            else:
+                for i in USE:
+                    # GrabCut needs the projected clevis on the tool; it asserts when the estimate is far off
+                    try:
+                        new[i] = grabcut_mask(images[i], frames[i], X, box=boxes[i]) * box_region(boxes[i], BOX_CLIP_PX)
+                    except cv2.error:
+                        pass
+            share = (time.perf_counter() - t0) / len(USE)
+            for i in USE:
+                m = new.get(i)
+                ok = m is not None and m.any()
+                if ok and args.mask_schedule == "gated":
+                    ok = mask_iou(m, first_masks[i]) >= GATE_IOU
+                if not ok:
+                    m = first_masks[i] if args.mask_schedule == "gated" else prev_masks[i]
+                    kept.append(frames[i]["frame_id"])
+                masks[i] = m
+                rt_img[i]["mask_s"] += share
+            if kept:
+                print(f"  pass {pas + 1}: re-seeded mask rejected/failed for frames {kept} -- kept "
+                      f"{'the first' if args.mask_schedule == 'gated' else 'the previous'} mask")
         valid = [None] * N
         for i in USE:
             t0 = time.perf_counter()
@@ -1160,7 +1695,8 @@ else:
               f"{np.mean([iou_valid(i, X, masks, valid) for i in USE]):.3f}")
 
     t0 = time.perf_counter()
-    ious = {i: iou_valid(i, X, masks, valid) for i in USE}
+    # measured against the frozen target (frozen / gated), so masks that follow the estimate can't hide bad frames
+    ious = {i: iou_valid(i, X, first_masks if args.mask_schedule != "reseed" else masks, valid) for i in USE}
     rt_joint["outlier_check_s"] = time.perf_counter() - t0
     thr = max(OUTLIER_IOU, float(np.median(list(ious.values()))) - OUTLIER_IOU_DROP)
     inliers = [i for i in USE if ious[i] >= thr]
@@ -1174,6 +1710,9 @@ else:
         X = fit_shared(inliers, X, masks, valid, lut, desc="inliers")
         rt_joint["refit_s"] = time.perf_counter() - t0
     X_dr = X
+    # health (no GT): how well the final calibration explains the frozen target masks on the kept frames
+    fit_valid_iou = float(np.mean([iou_valid(i, X, first_masks if args.mask_schedule != "reseed" else masks, valid)
+                                   for i in inliers]))
     fit_runtime = time.time() - t_start
     joint_s = rt_joint["edge_lut_s"] + rt_joint["pnp_init_s"] + sum(rt_joint["dr_passes_s"]) \
         + rt_joint["outlier_check_s"] + rt_joint["refit_s"]
@@ -1193,7 +1732,9 @@ else:
 def load_reference_calibrations():
     with open(os.path.join(ROOT, VARIANTS_JSON)) as fh:
         meta = json.load(fh)["meta"]
-    return to_mm(meta["cam_T_base_post_alignment"]), to_mm(meta["cam_T_base_pre_alignment"])
+    # stored in the raw frame of the camera the dataset was recorded against -> the reference camera's raw frame
+    C = raw_T_raw(CAMERA, DATASET_CAMERA)
+    return C @ to_mm(meta["cam_T_base_post_alignment"]), C @ to_mm(meta["cam_T_base_pre_alignment"])
 
 
 X_gt, X_marker = load_reference_calibrations()
@@ -1269,27 +1810,59 @@ def surgripe_metrics(X, i) -> dict:
 
 cal_metrics = {name: surgripe_metrics(Xc, CAL) for name, Xc in METHODS}
 
+# ── Health checks (no ground truth): a run that fails one is reported as FAILED ──────────────────────────────
+_fail = []
+if fit_valid_iou is not None and fit_valid_iou < HEALTH_MIN_FIT_IOU:
+    _fail.append(f"DR fit IoU with its own masks {fit_valid_iou:.3f} < {HEALTH_MIN_FIT_IOU} (masks and clevis model "
+                 "disagree -- the masks are probably on another part of the tool)")
+if len(inliers) < HEALTH_MIN_INLIER_FRAC * len(USE):
+    _fail.append(f"only {len(inliers)}/{len(USE)} frames kept after outlier rejection")
+if reg_info and reg_info.get("optimum_on_edge"):
+    _fail.append("registration optimum on the edge of its search range (setup-joint calibration too far off)")
+health = dict(ok=not _fail, failures=_fail, fit_valid_iou=fit_valid_iou, min_fit_valid_iou=HEALTH_MIN_FIT_IOU,
+              inliers=len(inliers), frames_fit=len(USE))
+print("Health: " + ("OK" if health["ok"] else "FAILED -- " + "; ".join(_fail))
+      + (f"  (DR fit IoU {fit_valid_iou:.3f})" if fit_valid_iou is not None else ""))
+
 # ── Text summary ──────────────────────────────────────────────────────────────
 lines = []
 W_ = 104
 lines.append("=" * W_)
 lines.append("hand_eye_diff_render_comparison.py — markerless hand-eye calibration by differentiable rendering".center(W_))
 lines.append("=" * W_)
+INIT_LABEL = ("Kinematic+stereo init" if init_method == "kinematic_stereo" else
+              f"{init_method.split(':', 1)[1]} init" if init_method.startswith("external:") else "PnP init (no prior)")
+lines.append("HEALTH    : " + ("OK" if health["ok"] else "FAILED -- " + "; ".join(health["failures"]))
+             + (f"  (DR fit IoU with its own masks {fit_valid_iou:.3f})" if fit_valid_iou is not None else ""))
 lines.append(f"Dataset   : {ROOT}  ({N} frames)")
-lines.append(f"Fit on    : frames {[frames[i]['frame_id'] for i in TRAIN]} (first {args.train_frac:.0%}; tip found in "
+lines.append(f"Fit on    : frames {[frames[i]['frame_id'] for i in TRAIN]} ({SPLIT_TXT}; tip found in "
              f"{len(USE)}, {len(inliers)} kept after outlier rejection)")
 lines.append(f"Held out  : frames {[frames[i]['frame_id'] for i in TEST]} -- never opened by the fit; the only frames scored")
 lines.append(f"Generated : {datetime.datetime.now().isoformat(timespec='seconds')}   fit runtime "
              f"{f'{fit_runtime:.0f}s' if fit_runtime is not None else 'n/a (report rebuilt with --reuse-fit)'}")
 lines.append("Ground truth = marker registration + 3D pose alignment (cam_T_base_post_alignment); used ONLY for scoring.")
-lines.append("DR inputs   = rectified right+left images, intrinsics / rect_T_cam_raw / stereo P, joint.stl, PSM kinematics.")
+lines.append(f"DR inputs   = rectified {CAMERA} (reference) + {OTHER} images, intrinsics / rect_T_cam_raw / stereo P, joint.stl, "
+             "PSM kinematics" + (" + setup-joint/ECM kinematics." if init_method == "kinematic_stereo" or
+                                  init_method.startswith("external:") and "suj" in init_method else "."))
 lines.append("              No marker calibration, no ground truth, no initial pose, no annotation.")
-lines.append(f"Pipeline    = stereo tool box -> GrabCut -> PnP init -> {args.mask_passes} DR passes (masks re-seeded from the")
-lines.append("              DR estimate after pass 1) -> outlier rejection + refit.")
+_sched_txt = {"frozen": "initial masks kept as the target", "gated": "masks re-seeded in passes 2-3 only when they agree "
+              "with the initial ones", "reseed": "masks re-seeded from the DR estimate after pass 1"}[args.mask_schedule]
+if init_method.startswith("external:"):
+    lines.append(f"Pipeline    = {init_method.split(':', 1)[1]} initial calibration + masks (hand_eye_diff_render_method.py, "
+                 f"masks on {len(USE)} frames) -> {args.mask_passes} DR passes")
+elif init_method == "kinematic_stereo":
+    lines.append(f"Pipeline    = setup-joint calibration -> stereo-kinematic registration -> {mask_source} initial masks"
+                 f" -> {args.mask_passes} DR passes")
+else:
+    lines.append(f"Pipeline    = stereo tool box -> GrabCut -> PnP init -> {args.mask_passes} DR passes")
+lines.append(f"              ({_sched_txt}) -> outlier rejection + refit." + (f"  [{mask_note}]" if mask_note else ""))
+if reg_info:
+    lines.append(f"Registration: {reg_info['correction_deg']:.1f} deg / {reg_info['correction_mm']:.1f} mm correction of "
+                 f"the setup-joint calibration, score {reg_info['score_start']:.3f} -> {reg_info['score_best']:.3f}")
 lines.append("")
 lines.append("Whole calibration vs ground truth (held-out frames):")
 lines.append(f"  {'':<26}{'clevis displ. (mm)':>20}{'rotation (deg)':>16}{'base origin (mm)':>18}")
-lines.append(f"  {'PnP init (no prior)':<26}{d0:>20.2f}{r0:>16.2f}{np.linalg.norm(X_init[:3, 3] - X_gt[:3, 3]):>18.2f}")
+lines.append(f"  {INIT_LABEL:<26}{d0:>20.2f}{r0:>16.2f}{np.linalg.norm(X_init[:3, 3] - X_gt[:3, 3]):>18.2f}")
 for name, _ in METHODS:
     o = overall[name]
     lines.append(f"  {name:<26}{o['mean_clevis_displacement_mm']:>20.2f}{o['rotation_err_deg']:>16.2f}"
@@ -1400,7 +1973,8 @@ def calibration_frame_pages(pdf):
     fid = frames[CAL]["frame_id"]
     DR = METHODS[1][0]
     m, eb = cal_metrics[DR], cal_breakdown
-    head = (f"{DATASET}: diff-render (markerless) as a 6D pose estimator -- last training frame {fid} "
+    head = ("" if health["ok"] else "[HEALTH CHECK FAILED: " + "; ".join(health["failures"])[:150] + "]\n") + (
+            f"{DATASET}: diff-render (markerless) as a 6D pose estimator -- last training frame {fid} "
             f"({CAL_STATUS})\nscored against the ground-truth pose (marker + 3D pose alignment)")
 
     # ── Page 1: overlay, zoomed outlines, SurgRIPE metrics, error breakdown ──
@@ -1560,7 +2134,7 @@ def metrics_table_page(pdf):
 
     ax2 = fig.add_axes([0.14, 0.24, 0.72, 0.22]); ax2.axis("off")
     ax2.set_title("Whole calibration, averaged over the held-out frames", fontsize=10, loc="left")
-    cal = [["PnP init (no prior)", f"{d0:.2f}", f"{r0:.2f}", f"{np.linalg.norm(X_init[:3, 3] - X_gt[:3, 3]):.2f}"]]
+    cal = [[INIT_LABEL, f"{d0:.2f}", f"{r0:.2f}", f"{np.linalg.norm(X_init[:3, 3] - X_gt[:3, 3]):.2f}"]]
     cal += [[n, f"{overall[n]['mean_clevis_displacement_mm']:.2f}", f"{overall[n]['rotation_err_deg']:.2f}",
              f"{overall[n]['base_origin_err_mm']:.2f}"] for n, _ in METHODS]
     tab2 = ax2.table(cellText=cal, colLabels=["Calibration", "mean clevis\ndisplacement (mm)", "rotation\nerr (deg)",
@@ -1600,7 +2174,7 @@ if masks is not None:
 # the pose fits and the "DR region" IoU use only the pixels the DR loss uses (valid_map at the final estimate);
 # the full-mask IoU is reported too. Runs after the fit, so nothing here can influence the calibration.
 AUTO_MASK_DIR = os.path.join(OUT_DIR, "masks")
-HAND_DIR = args.hand_seg_dir or os.path.join(ROOT, HAND_SEG_SUBDIR)
+HAND_DIR = args.hand_seg_dir or os.path.join(ROOT, HAND_SEG_SUBDIR + CAM_SUFFIX)   # drawings are per camera
 _md5 = lambda a: hashlib.md5(np.ascontiguousarray(a).tobytes()).hexdigest()
 _mask_path = lambda fid: os.path.join(AUTO_MASK_DIR, f"mask-{fid:04d}.png")
 
@@ -1624,14 +2198,19 @@ def final_auto_masks():
             print(f"Mask baseline: using the run's saved masks ({AUTO_MASK_DIR})")
             return am, saved
     print("Mask baseline: this run's masks are not on disk -- rebuilding them from its final calibration")
-    bx, nr, _ = stereo_boxes([images[i] for i in TRAIN], [lefts[i] for i in TRAIN])
+    bx, nr, _ = stereo_boxes([images[i] for i in TRAIN], [others[i] for i in TRAIN])
     bx, nr = dict(zip(TRAIN, bx)), dict(zip(TRAIN, nr))
     am = {}
     for i in tqdm(USE, desc="  rebuild masks", leave=False):
         if bx[i] is None:
             continue
-        m = (grabcut_mask(images[i], frames[i], X_dr) * box_region(bx[i], BOX_CLIP_PX) if args.mask_passes > 1
-             else box_grabcut(images[i], bx[i], nr[i]))
+        try:
+            m = (grabcut_mask(images[i], frames[i], X_dr, box=bx[i]) * box_region(bx[i], BOX_CLIP_PX) if args.mask_passes > 1
+                 else box_grabcut(images[i], bx[i], nr[i]))
+        except cv2.error:
+            m = None
+        if m is None or not m.any():                 # estimate off the tool: fall back to the stereo-box mask
+            m = box_grabcut(images[i], bx[i], nr[i])
         if m.any():
             am[i] = m.astype(np.uint8)
             cv2.imwrite(_mask_path(frames[i]["frame_id"]), am[i] * 255)
@@ -1693,12 +2272,26 @@ def run_mask_baseline():
     model = seg.ClevisModel(os.path.join(args.model_root, "joint.stl"))
     by_fid = {frames[i]["frame_id"]: i for i in auto}
     cand = sorted(auto)
-    pick = cand if not 0 < args.seg_frames < len(cand) else \
-        [cand[k] for k in np.unique(np.round(np.linspace(0, len(cand) - 1, args.seg_frames)).astype(int))]
-    recs = [dict(frame_index=frames[i]["frame_id"], right_rect_image=os.path.abspath(frames[i]["img_path"]))
-            for i in pick]
     os.makedirs(HAND_DIR, exist_ok=True)
     ann = seg.load_annotations(HAND_DIR)
+    even = lambda lst, n: [lst[k] for k in np.unique(np.round(np.linspace(0, len(lst) - 1, n)).astype(int))]
+    drawn = [i for i in cand if ann["frames"].get(str(frames[i]["frame_id"]), {}).get("status") == "saved"]
+    if not 0 < args.seg_frames < len(cand):
+        pick = cand
+    elif not drawn:
+        pick = even(cand, args.seg_frames)
+    elif len(drawn) >= args.seg_frames:
+        pick = even(drawn, args.seg_frames)
+    else:
+        # keep the frames already drawn, add the ones farthest (in frame order) from the picked set -- raising
+        # --seg-frames only asks for the new drawings
+        pos = [cand.index(i) for i in drawn]
+        while len(pos) < args.seg_frames:
+            gaps = lambda k: sorted(abs(k - p) for p in pos)[:2] + [0]
+            pos.append(max((k for k in range(len(cand)) if k not in pos), key=lambda k: (*gaps(k)[:2], -k)))
+        pick = [cand[k] for k in sorted(pos)]
+    recs = [{"frame_index": frames[i]["frame_id"], "reference_camera": CAMERA,
+             f"{CAMERA}_rect_image": os.path.abspath(frames[i]["img_path"])} for i in pick]
     status = lambda r: ann["frames"].get(str(r["frame_index"]), {}).get("status", "pending")
     pending = [r["frame_index"] for r in recs if status(r) not in ("saved", "skipped")]
     if pending and not args.no_annotate:
@@ -1941,7 +2534,8 @@ def write_mask_vs_segmentation_pdf(pdf_path):
 
 if mask_baseline:
     mask_frame_idx = {frames[i]["frame_id"]: i for i in ALL}
-    write_mask_vs_segmentation_pdf(os.path.join(args.eval_dir, SEG_PDF_NAME))
+    write_mask_vs_segmentation_pdf(os.path.join(args.eval_dir, f"{args.report_name}_mask_vs_segmentation.pdf"
+                                                if args.report_name else SEG_PDF_NAME))
 
 cal_breakdown = error_breakdown(X_dr, CAL)
 with PdfPages(pdf_path) as pdf:
@@ -1967,7 +2561,8 @@ with PdfPages(pdf_path) as pdf:
 
 result = dict(
     generated=datetime.datetime.now().isoformat(timespec="seconds"), dataset=os.path.abspath(ROOT),
-    dr_inputs=["right_rect + left_rect images", "camera_matrix_right_rect", "rect_T_cam_raw",
+    reference_camera=CAMERA, dataset_reference_camera=DATASET_CAMERA,
+    dr_inputs=[f"{CAMERA}_rect (reference) + {OTHER}_rect images", f"stereo_rectification {CAMERA} P[:3,:3] and R",
                "stereo_rectification P matrices", "joint.stl", "base_T_gripper", "base_T_shaft_end"],
     frames=[f["frame_id"] for f in frames], train_frames=[frames[i]["frame_id"] for i in TRAIN],
     test_frames=[frames[i]["frame_id"] for i in TEST], tip_found=[frames[i]["frame_id"] for i in USE],
@@ -1979,6 +2574,8 @@ result = dict(
     calibration_frame=dict(frame_id=frames[CAL]["frame_id"], status=CAL_STATUS, model_diameter_mm=SR_DIAM,
                            surgripe_metrics=cal_metrics, error_breakdown_diff_render=cal_breakdown),
     runtime=runtime, auto_masks=auto_mask_info, mask_baseline=mask_baseline,
+    init_method=init_method, mask_source=mask_source, mask_schedule=args.mask_schedule, mask_note=mask_note,
+    registration=reg_info, health=health,
 )
 if args.reuse_fit:
     result["generated_fit"] = fit_generated
