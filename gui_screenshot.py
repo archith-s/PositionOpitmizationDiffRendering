@@ -3,7 +3,8 @@ Opens the real GUI on a frame of an (extracted copy of an) alignment dataset, re
 correction (works around the GUI's slider bug, see below), grabs the window with ImageMagick `import`, closes it.
 Never presses a key, so nothing is saved. Needs a display.
   python3 gui_screenshot.py <dataset_dir> <frame> <out.png> <win_w> <win_h>
-  (paper: 1940 1420 -> gui_big.png, 560 700 -> gui_small.png; frame 10 of hand_eye_rodrigues_dataset.zip)
+  (paper: 1940 1420 -> gui_big.png, 560 700 -> gui_small.png; frame 10 of a copy of
+   ~/MarkerlessCalibDatasets/run1.1/hand_eye_rodrigues_dataset)
 """
 import sys, os, time, subprocess
 sys.path.insert(0, os.path.expanduser('~/hand_eye_collection_scripts'))

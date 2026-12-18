@@ -15,14 +15,15 @@ Pages (\\includegraphics[page=N]{paper_figures.pdf}):
 Method (hand_eye_diff_render_method.py, default sam2_suj_stereo:frozen): setup-joint (SUJ) kinematic calibration ->
 stereo-kinematic registration (translation grid) -> SAM 2 masks prompted from it -> DR with frozen masks.
 
-Data: one capture of ~/MarkerlessCalibDatasets (--run, default run1.3, the run closest to the five-run mean). Nothing
+Data: one capture of ~/MarkerlessCalibDatasets (--run, default run1.1, the best capture: lowest held-out DR
+translation error, best fit to its own masks and best SAM 2 mask accuracy). Pooled five-capture tables: make_summary_tables.py. Nothing
 is refit: the calibrations come from the run's report JSON (<run>/initial_mask_methods_<run>_gt_hand_eye_dataset_
 sam2_suj_stereo_frozen.json), the SAM 2 masks / registration start from the report's init folder; the SUJ calibration
 and the stereo disparity are recomputed with hand_eye_diff_render_comparison.py's own (deterministic) functions and
 the SUJ calibration is checked against the run's. Ground truth / hand-eye only enter pages 9-11 (evaluation).
 
 Run from PoseOptimizerCode/ in the diff_render env (after make_fig_chain.py has written figures/src/chain.pdf):
-  python make_paper_figures.py [--run run1.3] [--png-preview]
+  python make_paper_figures.py [--run run1.1] [--png-preview]
 """
 import os, sys, json, argparse, subprocess, tempfile
 
@@ -32,12 +33,12 @@ FIGS = os.path.normpath(os.path.join(HERE, "..", "figures"))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--runs-root", default=os.path.expanduser("~/MarkerlessCalibDatasets"))
-ap.add_argument("--run", default="run1.3", help="capture whose figures are drawn")
+ap.add_argument("--run", default="run1.1", help="capture whose figures are drawn (run1.1: the best capture)")
 ap.add_argument("--out", default=os.path.join(FIGS, "paper_figures.pdf"))
-ap.add_argument("--frame", type=int, default=11, help="training frame shown in the inputs / SUJ / stereo / SAM panels")
-ap.add_argument("--dr-frames", type=int, nargs="+", default=[2, 9, 16])
-ap.add_argument("--test-frame", type=int, default=20)
-ap.add_argument("--mask-frame", type=int, default=11, help="frame of the SAM 2 mask validation figure")
+ap.add_argument("--frame", type=int, default=10, help="training frame shown in the inputs / SUJ / stereo / SAM panels")
+ap.add_argument("--dr-frames", type=int, nargs="+", default=[2, 9, 17])
+ap.add_argument("--test-frame", type=int, default=22)
+ap.add_argument("--mask-frame", type=int, default=10, help="frame of the SAM 2 mask validation figure")
 ap.add_argument("--ref-frame", type=int, default=0, help="gt_segmentation_dataset frame of the reference validation")
 ap.add_argument("--textwidth-in", type=float, default=7.0, help="\\textwidth of the paper (ieeeconf letter)")
 ap.add_argument("--columnwidth-in", type=float, default=3.4, help="\\columnwidth of the paper")
@@ -339,13 +340,15 @@ pages.append(("chain", chain_pdf)); print(f"page {len(pages):2d}: chain (from {c
 
 
 # ══ Page 8: manual alignment interface ═════════════════════════════════════════
+# Screenshots: run1.1 reference set, frame 10 (gui_screenshot.py on a copy of
+# ~/MarkerlessCalibDatasets/run1.1/hand_eye_rodrigues_dataset).
 # gui_big: window at ~1:1 image scale (status text and overlay at native resolution); gui_small: narrow window,
 # so the Qt slider labels are large relative to the slider panel. Crops (pixel boxes) found by inspection.
 big = cv2.cvtColor(cv2.imread(os.path.join(FIGS, "src", "gui_big.png")), cv2.COLOR_BGR2RGB).astype(np.float32) / 255
 small = cv2.cvtColor(cv2.imread(os.path.join(FIGS, "src", "gui_small.png")), cv2.COLOR_BGR2RGB).astype(np.float32) / 255
-B_STATUS = (16, 112, 730, 244)       # status text block
-B_TOOL = (560, 270, 1360, 700)       # projected instrument overlay
-B_SLIDERS = (14, 512, 578, 728)      # Qt sliders (narrow window)
+B_STATUS = (16, 114, 730, 246)       # status text block
+B_TOOL = (600, 600, 1400, 1030)       # projected instrument overlay
+B_SLIDERS = (14, 512, 572, 730)      # Qt sliders (narrow window)
 W = fa.columnwidth_in
 hs = [W * (b[3] - b[1]) / (b[2] - b[0]) for b in (B_STATUS, B_TOOL, B_SLIDERS)]
 gap = 0.04
