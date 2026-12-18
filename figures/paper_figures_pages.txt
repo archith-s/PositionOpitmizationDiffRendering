@@ -1,0 +1,11 @@
+1	pipeline_inputs
+2	pipeline_suj
+3	pipeline_reg
+4	pipeline_sam
+5	pipeline_dr
+6	pipeline_output
+7	chain
+8	interface
+9	mask_valid
+10	qualitative
+11	ref_valid

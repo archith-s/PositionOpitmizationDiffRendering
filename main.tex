@@ -1,0 +1,350 @@
+% \documentclass[conference]{IEEEtran}
+\documentclass[letterpaper, 10 pt, conference, twocolumn]{ieeeconf}
+
+\IEEEoverridecommandlockouts
+% The preceding line is only needed to identify funding in the first footnote. If that is unneeded, please comment it out.
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{multirow}
+\usepackage{xcolor}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+% The pipeline figure (Fig. 1) is laid out with TikZ.
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+% Clickable citations/references (load last). Use [hidelinks] for no colour.
+% ieeeconf defines a fake \NAT@parse that stops hyperref from linking
+% citations; undefine it so \cite numbers link to the bibliography.
+\makeatletter\let\NAT@parse\undefined\makeatother
+\usepackage[colorlinks=true,citecolor=blue,linkcolor=blue,urlcolor=blue]{hyperref}
+
+% Red placeholder marker -- search for \ph{ to find anything still to fill in.
+\newcommand{\ph}[1]{\textcolor{red}{[#1]}}
+
+% Every image figure is one page of paper_figures.pdf, next to this file
+% (vector text, made by PoseOptimizerCode/make_paper_figures.py). Each page
+% is drawn at its printed size, so do not scale the figures much or the
+% 6-7 pt text changes size. Page 7 is Fig. 2 (frames and transforms).
+\newcommand{\figpdf}{paper_figures.pdf}
+
+% Pipeline-figure panel #1 = page of \figpdf; #2 = description shown in a
+% red placeholder box if the PDF is missing.
+\newlength{\panelw}\setlength{\panelw}{0.255\textwidth}
+\newlength{\panelh}\setlength{\panelh}{0.155\textwidth}
+\newcommand{\pipepanel}[2]{%
+  \IfFileExists{\figpdf}%
+    {\includegraphics[page=#1,width=\panelw,height=\panelh,keepaspectratio]{\figpdf}}%
+    {\fbox{\parbox[c][\panelh][c]{\panelw}{\centering\scriptsize\ph{#2}}}}}
+
+% =====================================================================
+% LABEL MAP (printed numbers follow order of appearance).
+%   Fig. 1  markerless pipeline (main) .... fig:pipeline     (I, III-C)
+%   Fig. 2  frames and transforms (p. 7) .. fig:chain        (I, III-B)
+%   Fig. 3  manual alignment interface .... fig:interface    (IV-A)
+%   Fig. 4  reference vs hand seg., frame 0 fig:ref_valid    (V-A)
+%   Fig. 5  SAM 2 mask validation, frame 11 fig:mask_valid   (V-B)
+%   Fig. 6  qualitative held-out frame 20 . fig:qualitative  (V-C)
+%   (image figures = pages of paper_figures.pdf, see the preamble; Figs. 1
+%    and 4-6 from capture run1.3, the capture closest to the five-capture mean)
+%   Table I   held-out errors per capture . tab:accuracy     (V-C)
+%   Eq. 1-6 ............................... eq:cam_pose, eq:suj, eq:reg, eq:dr, eq:gt, eq:metrics
+% =====================================================================
+
+\begin{document}
+
+\title{Markerless Hand Eye Calibration Through 6d Pose Estimation}
+
+\author{%
+     Archith Seshadri$^{*2}$, Juan Antonio Barragan$^{*1}$, Peter Kazanzides$^1$%
+     \thanks{$^1$Department of Computer Science, Johns Hopkins University, Baltimore, MD, 21218, USA.
+     Email: {\tt \{aseshad4, jbarrag3, pkaz\}@jhu.edu}}
+     % \thanks{$^*$Equal contributions}
+}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Hand-eye calibration in the da Vinci Research Kit (dVRK) estimates the rigid transformation between the stereo endoscope and the base of the patient-side manipulator (PSM), enabling instrument localization in the camera frame from robot kinematics alone. The standard procedure requires a marker to be mounted on the instrument and a dedicated motion routine, and it must be repeated whenever the endoscope or setup joints are moved. We propose a markerless method that uses the instrument itself as the calibration target and needs only stereo endoscope images in ordinary poses, the robot kinematics, and the instrument's CAD model. A coarse calibration is read from the setup-joint kinematics, its translation is corrected by registering the kinematically placed instrument to stereo depth, the instrument is then segmented by SAM~2 prompted from that estimate, and differentiable rendering optimizes a single 6-DoF correction shared by all frames until the rendered clevis silhouette matches the segmented instrument in every image. Fitting one transform across many poses reduces depth and roll ambiguities that a single silhouette cannot resolve. On held-out frames of five independent captures, evaluated against a manually refined reference, the method achieved $2.05 \pm 0.58$~mm translation error, $5.46 \pm 2.72$~deg rotation error, and 0.694 IoU, compared with $4.54 \pm 3.02$~mm, $2.40 \pm 1.76$~deg, and 0.449 IoU for the marker-based baseline, in about 52~s and without added hardware or a dedicated routine.
+\end{abstract}
+
+\begin{keywords}
+hand-eye calibration, da Vinci Research Kit, markerless calibration, differentiable rendering, 6D pose estimation, surgical robotics
+\end{keywords}
+
+% =====================================================================
+\section{Introduction}\label{sec:intro}
+
+In the da Vinci Research Kit (dVRK) \cite{kazanzides2014}, the patient-side manipulator (PSM) holds the surgical instrument, and its forward kinematics give the instrument's pose relative to the PSM base frame at the remote centre of motion (RCM). The stereo endoscope observes the instrument in its own optical frame, but nothing measured directly links the two frames. Hand-eye calibration estimates this camera-to-base transform (Eq.~\ref{eq:cam_pose}). Once it is known, the pose of the instrument in the camera frame follows from kinematics alone, as needed for augmented-reality overlays, image-guided and autonomous control, and automatic data labelling. In this paper, we obtain the calibration with a markerless approach from endoscope images of the instrument itself. Fig.~\ref{fig:pipeline} gives an overview of the proposed method.
+\begin{equation}
+{}^{C}T_{E}(q) = {}^{C}T_{B} \cdot {}^{B}T_{E}(q)
+\label{eq:cam_pose}
+\end{equation}
+
+The transform could in principle be composed through the world frame and the setup joints (SUJ) (Fig.~\ref{fig:chain}), but the SUJ are passive, positioned by hand, and read by low-resolution potentiometers, so this estimate has large errors. Calibrating to the PSM base directly leaves only the accurate PSM kinematics in the chain, but it must be redone whenever the SUJ or endoscope is moved or the camera is re-calibrated. The standard calibration method is marker-based (Section~\ref{sec:related}) where a marker is fixed near the wrist, and the robot runs a dedicated motion routine while the marker is detected in the images. The marker must be printed at a precise scale, mounted rigidly, and removed afterwards, and any error or looseness in the mount enters the calibration. The routine halts normal operation, and marker detection degrades at oblique angles, under specular highlights, and with motion blur.
+
+We instead use the instrument itself as the calibration target. Its geometry is known from its CAD model, and its pose relative to the PSM base is measured by the kinematics at every frame, so under any estimate of the calibration the CAD model can be rendered into each image and compared with the observed instrument. Our method starts from the coarse calibration that the setup joints already provide, corrects its position with stereo depth, segments the instrument with a promptable foundation model, and then refines one transform, shared by all frames, by differentiable rendering (DR) until the rendered and observed instruments agree in every image. Because one transform must explain every frame, ambiguities that one image cannot resolve, such as depth along the line of sight or roll about the near-symmetric clevis, are reduced by the variety of poses. Recalibration therefore needs only a few frames of ordinary operation and could even be run on previously recorded video.
+
+In summary, this paper presents the following contributions:
+\begin{enumerate}
+\item A markerless hand-eye calibration algorithm that fits a single camera-to-base transform jointly over all frames by differentiable silhouette rendering of the instrument's CAD model against fixed instrument masks (Section~\ref{sec:dr}).
+\item A fully automatic pipeline around this algorithm that requires only stereo endoscope images, the instrument's mesh, and the robot kinematics: it initializes from the setup-joint kinematics, corrects them by a deterministic stereo-kinematic registration, and segments the instrument with SAM~2 \cite{ravi2024sam2} prompted from the result, with no marker, prior hand-eye calibration, or manual input (Fig.~\ref{fig:pipeline}).
+\item A comparison against the standard marker-based procedure on five independent captures in accuracy, runtime, and practical setup cost.
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+% Main figure: markerless pipeline. Placed first in the source so that it
+% is numbered Fig. 1. Each panel is a page of \figpdf (see \pipepanel in
+% the preamble), made by PoseOptimizerCode/make_paper_figures.py from
+% capture run1.3 (hand_eye_diff_render_method.py, sam2_suj_stereo:frozen,
+% report of 2026-12-10).
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  panel/.style={inner sep=0pt},
+  lab/.style={align=center, font=\footnotesize, text width=\panelw,
+              minimum height=3.9em, inner sep=1pt, anchor=north},
+  flow/.style={-{Latex[length=2mm]}, thick},
+  carry/.style={font=\scriptsize, inner sep=1pt, yshift=1.5pt},
+  loopback/.style={-{Latex[length=2mm]}, thick, dashed}]
+% ---- row 1: inputs, setup-joint start, stereo-kinematic registration
+\node[panel] (p0) {\pipepanel{1}{Inputs: rectified stereo pair, small render of the clevis CAD model, and a $q_1 \ldots q_N$ joint-readings icon}};
+\node[panel, right=11mm of p0] (p1) {\pipepanel{2}{1: clevis rendered under the setup-joint calibration, off the instrument}};
+\node[panel, right=11mm of p1] (p2) {\pipepanel{3}{2: stereo disparity with clevis points under the setup-joint and registered calibrations}};
+\node[lab] (l0) at ($(p0.south)+(0,-1mm)$) {\textbf{Inputs}\\ $N$ stereo frames + PSM and setup-joint kinematics + clevis CAD};
+\node[lab] (l1) at ($(p1.south)+(0,-1mm)$) {\textbf{1. Setup-joint start}\\ Kinematic chain through $W$ $\rightarrow$ ${}^{C}T_{B}^{SUJ}$};
+\node[lab] (l2) at ($(p2.south)+(0,-1mm)$) {\textbf{2. Stereo registration}\\ One shared translation fitting stereo depth $\rightarrow$ ${}^{C}T_{B}^{(0)}$};
+% ---- row 2: segmentation, differentiable rendering, output
+\node[panel, anchor=north] (p3) at ($(l0.south)+(0,-12mm)$) {\pipepanel{4}{3: SAM 2 prompt box and point from the registration, resulting mask, excluded regions darkened}};
+\node[panel, right=11mm of p3] (p4) {\pipepanel{5}{4: stack of 3 frames, rendered silhouette over the mask, before (registration) and after (converged)}};
+\node[panel, right=11mm of p4] (p5) {\pipepanel{6}{Output: final clevis overlay on a held-out frame}};
+\node[lab] (l3) at ($(p3.south)+(0,-1mm)$) {\textbf{3. Segmentation}\\ SAM 2 prompted from ${}^{C}T_{B}^{(0)}$ $\rightarrow$ masks $S_i^{obs}$};
+\node[lab] (l4) at ($(p4.south)+(0,-1mm)$) {\textbf{4. Differentiable rendering}\\ One shared $\delta T$, optimized over all frames};
+\node[lab] (l5) at ($(p5.south)+(0,-1mm)$) {\textbf{Output}\\ {\normalsize ${}^{C}T_{B}^{DR}$}};
+% ---- forward arrows, labelled with what they carry
+\draw[flow] (p0.east) -- node[carry, above] {kinematics} (p1.west);
+\draw[flow] (p1.east) -- node[carry, above] {${}^{C}T_{B}^{SUJ}$} (p2.west);
+\draw[flow] (l2.south) -- ++(0,-4mm) -| (p3.north);
+\node[carry, anchor=south] at ($(l1.south)+(0,-4mm)$) {${}^{C}T_{B}^{(0)}$};
+\draw[flow] (p3.east) -- node[carry, above] {$S_i^{obs}$, ${}^{C}T_{B}^{(0)}$} (p4.west);
+\draw[flow] (p4.east) -- node[carry, above] {${}^{C}T_{B}^{DR}$} (p5.west);
+% ---- feedback: each pass restarts from the previous estimate; the masks
+% stay fixed, only the excluded regions follow the estimate
+\draw[loopback] ($(p4.north)+(6mm,0)$) -- ++(0,2mm) -| ($(p4.north)+(-6mm,0)$);
+\node[carry, anchor=south] at ($(p5.north)+(0,2mm)$) {same masks, $\times$4 passes};
+\end{tikzpicture}
+\caption{Markerless hand-eye calibration pipeline (capture run1.3). The left image of each pair is segmented and rendered into; the right image serves only for stereo depth. Solid arrows carry the labelled data; dashed arrow: each refinement pass restarts from the previous estimate with the same masks, and only the excluded regions are recomputed. Panels 1--3: training frame 11. Panel 1: clevis rendered under the setup-joint calibration ${}^{C}T_{B}^{SUJ}$, off the instrument (17~mm from the reference on average in this capture). Panel 2: stereo disparity of that frame, with clevis CAD points projected under ${}^{C}T_{B}^{SUJ}$ (red) and under the registered ${}^{C}T_{B}^{(0)}$ (yellow); the 18~mm shift is one translation shared by all 20 training frames. Panel 3: SAM~2 prompt (dashed box and star) derived from ${}^{C}T_{B}^{(0)}$ and the resulting mask (cyan); darkened pixels are excluded from the loss. Panel 4: training frames 2, 9, and 16, with the clevis rendered under ${}^{C}T_{B}^{(0)}$ (top, yellow) and ${}^{C}T_{B}^{DR}$ (bottom, copper) over the mask (cyan). Output: held-out frame 20 under ${}^{C}T_{B}^{DR}$.}
+\label{fig:pipeline}
+\end{figure*}
+
+% =====================================================================
+\section{Related Work}\label{sec:related}
+
+The standard dVRK camera registration \cite{dvrkreg} attaches a marker, here a 15~mm ArUco marker, near the instrument's wrist and moves the robot through poses spanning the field of view and a range of shaft roll angles within an operator-defined safe workspace. At each pose, the marker's pose in the camera frame is recovered by corner detection and Perspective-n-Point (PnP) pose estimation, and the tool's pose by forward kinematics. Differencing pairs of poses cancels the unknown marker-to-tool offset and yields the classic hand-eye equation $AX = XB$ with $X = {}^{C}T_{B}$, following Tsai and Lenz \cite{tsai1989} adapted to the eye-to-hand setup, which is solved in closed form with Horaud and Dornaika's method \cite{horaud1995}. We use this procedure as the marker-based baseline and as the starting point of our reference calibration (Section~\ref{sec:gt}).
+
+Marker-based calibration appears throughout surgical robotics. Calibration boards have been used directly on the dVRK, for example for an RGB-D-augmented setup \cite{roberti2020}, markers have been read by an external optical tracker with the calibration recovered by point-set registration \cite{ozguner2020}, and closed-form solvers tailored to surgery, such as an adjoint-transformation formulation, have been proposed \cite{pachtrachai2018}. A recent survey of the first-generation dVRK found that most researchers rely on marker-based hand-eye calibration because it remains the most reliable option \cite{cui2025}. Because detection accuracy limits these methods, separate effort has gone into marker design, including hybrid cylindrical markers for tool shafts \cite{zhang2017} and patterns that push shaft-tracking error below a millimeter \cite{cartucho2021}. Our method instead removes the marker and the dedicated motion routine altogether.
+
+% =====================================================================
+\section{Methodology}\label{sec:methods}
+
+\subsection{Problem Definition}\label{sec:problem}
+We estimate the hand-eye calibration ${}^{C}T_{B}$, where $C$ is the camera frame and $B$ is the PSM base frame, without attaching any marker to the instrument. The CAD model of the instrument's wrist is known and its pose relative to $B$ is given by forward kinematics, so any estimate of ${}^{C}T_{B}$ places the wrist in the camera frame through Eq.~\ref{eq:cam_pose}, where it can be rendered into the image as a silhouette. If the estimate is correct, the rendered silhouette coincides with the observed instrument. The method uses this in two steps. First, an initial estimate is computed from the robot's own kinematics and the stereo images: the setup joints give a coarse calibration, and its position is corrected by registering the kinematically placed instrument to stereo depth, with no hand-eye prior, marker, or manual input. The instrument is then segmented in every frame by a promptable segmentation model pointed at the instrument by this estimate. Second, differentiable rendering (DR) refines the estimate, updating a single calibration shared by all frames to reduce its mismatch with the segmented instrument (Sections~\ref{sec:markerless}--\ref{sec:dr}). We assume only that the instrument's wrist is visible in each frame and that the setup-joint kinematics place it within a few centimetres of its true position; nothing is assumed about the background, the framing, or where the instrument enters the image.
+
+\subsection{Notation and Camera Model}\label{sec:notation}
+Poses are $4 \times 4$ rigid transformations $T$ with rotation $R$ and translation $t$, and ${}^{j}T_{i}$ is the pose of frame $i$ in frame $j$. The frames (Fig.~\ref{fig:chain}) are the camera frame $C$, the optical frame of the stereo endoscope's left camera, the PSM base frame $B$ at the RCM, the instrument frame $E$ attached to the wrist clevis, and the world frame $W$, to which the setup joints link both $B$ and the tip frame $M$ of the endoscope manipulator (ECM) that holds the camera. The PSM joint vector read from the encoders is $q$, so ${}^{B}T_{E}(q)$ is the instrument pose from forward kinematics, and $q_i$ is the joint vector recorded with frame $i$. Forward kinematics gives the frames of the pitch pin and the jaw pivot, and $E$ is built from them: its origin is at the pitch pin, one axis points from the pitch pin to the jaw pivot, and a second axis is the jaw pivot's pin axis, made orthogonal to the first. Estimates of ${}^{C}T_{B}$ are distinguished by a superscript. The stereo endoscope is calibrated with a ChArUco board \cite{garrido2014}, giving each camera's intrinsics and lens distortion and the stereo extrinsics, and the pair is rectified so that corresponding features lie on the same scan line. Poses in $C$ are rotated into the rectified left camera before projection, and $K$ is that camera's pinhole intrinsics matrix.
+
+\begin{figure}[t]
+\centering
+% Page 7 of paper_figures.pdf (vector, made by make_fig2.py with matplotlib).
+\includegraphics[page=7,width=\columnwidth]{\figpdf}
+\caption{Frames and transforms. Forward kinematics give ${}^{B}T_{E}(q)$ (green); hand-eye calibration estimates ${}^{C}T_{B}$ (orange), giving ${}^{C}T_{E}$ (blue) by Eq.~\ref{eq:cam_pose}. The path through the world frame $W$ (grey) relies on the low-accuracy setup joints.}
+\label{fig:chain}
+\end{figure}
+
+\subsection{Markerless Calibration Overview}\label{sec:markerless}
+The markerless calibration takes the following inputs, none of which require added hardware: (i) $N$ rectified stereo image pairs of the instrument in ordinary poses, (ii) the PSM joint vector $q_i$ and the setup-joint and ECM kinematics recorded with each pair, (iii) the stereo camera calibration (intrinsics $K$ and baseline), and (iv) a CAD mesh of the wrist clevis, the large needle driver (LND) model from SurgRIPE \cite{surgripe}, posed by ${}^{B}T_{E}(q_i)$. Its output is a single calibration ${}^{C}T_{B}^{DR}$, named for the differentiable rendering that produces it and shared by all frames. Segmentation and rendering use the left image of each pair, while the right image is used only for stereo disparity. The pipeline has four stages (Fig.~\ref{fig:pipeline}): (1) a setup-joint calibration ${}^{C}T_{B}^{SUJ}$ read from the kinematics and (2) its stereo-kinematic registration, which together give the initial calibration ${}^{C}T_{B}^{(0)}$ (Section~\ref{sec:init}); (3) segmentation by SAM~2 prompted from ${}^{C}T_{B}^{(0)}$, which gives a binary instrument mask $S_i^{obs}$ per frame (Section~\ref{sec:mask}); and (4) refinement by DR, which uses the masks, validity maps $V_i$ marking pixels excluded from the loss, and the clevis mesh to produce ${}^{C}T_{B}^{DR}$ (Section~\ref{sec:dr}). Every stage is deterministic, and the reference calibration of Section~\ref{sec:gt} is never read.
+
+\subsection{Initialization from Setup Joints and Stereo}\label{sec:init}
+\textit{Setup-joint start} (stage 1). The dVRK already estimates ${}^{C}T_{B}$ through the world frame (Fig.~\ref{fig:chain}): the setup-joint and ECM kinematics give the poses ${}^{W}T_{M}$ of the ECM tip and ${}^{W}T_{B}$ of the PSM base, and the camera is taken to sit at the ECM tip with the fixed nominal rotation ${}^{C}T_{M}$ of the dVRK convention (Eq.~\ref{eq:suj}). The rotations and translations of this chain are averaged over the training frames. As discussed in Section~\ref{sec:intro}, the passive setup joints make this estimate too coarse for use: on our captures it placed the clevis 14--26~mm from the reference with 1.5--9.5~deg of rotation error, so the rendered clevis misses the instrument entirely (panel 1 of Fig.~\ref{fig:pipeline}). It nevertheless puts the instrument in roughly the right part of the scene and orientation, which is all the following stages need.
+\begin{equation}
+{}^{C}T_{B}^{SUJ} = {}^{C}T_{M} \cdot \left({}^{W}T_{M}\right)^{-1} \cdot {}^{W}T_{B}
+\label{eq:suj}
+\end{equation}
+
+\textit{Stereo-kinematic registration} (stage 2). Because the setup joints are fixed during capture, their error is a single camera-to-base error shared by all frames, so we correct it with one rigid translation $\Delta t$ chosen so that the instrument, placed in every frame by the PSM kinematics, lands where the stereo pair sees it (Eq.~\ref{eq:reg}). Stereo disparity $d_i$ is computed for each training frame by semi-global block matching \cite{hirschmuller2008}. Under a candidate $\Delta t$, about 300 points of the clevis mesh and points on the visible half of the shaft surface, out to 60~mm from the pitch pin, are projected into frame $i$; a point agrees with the stereo if its predicted disparity $f b / z$ ($f$ focal length, $b$ baseline, $z$ depth) matches $d_i$ within $\max(3~\text{px}, 10\%)$. The tolerance is loose because the stereo reads the instrument a few percent closer than the kinematics on every capture. The agreement terms $a_i^{clev}$ and $a_i^{shaft}$ are the fractions of agreeing clevis and shaft points. Agreement alone lets the clevis slide back along the shaft, where the depth also matches, so a free-space term $o_i$ penalizes probes placed just outside the projected clevis outline (its convex hull enlarged by 30\%) that the stereo sees occupied at the clevis depth; probes inside the projected jaw fan or shaft, where the instrument legitimately is, are not counted.
+\begin{equation}
+\begin{gathered}
+\Delta t^{*} = \arg\max_{\Delta t \in \mathcal{G}} \frac{1}{N}\sum_{i=1}^{N}\left(a_i^{clev}(\Delta t) + a_i^{shaft}(\Delta t) - o_i(\Delta t)\right) \\
+{}^{C}T_{B}^{(0)} = \mathrm{Tr}(\Delta t^{*}) \cdot {}^{C}T_{B}^{SUJ}
+\end{gathered}
+\label{eq:reg}
+\end{equation}
+\noindent The score is searched exhaustively on a grid $\mathcal{G}$, first $\pm 40$~mm at 5~mm steps about ${}^{C}T_{B}^{SUJ}$, re-centred while the optimum lies on its edge, then $\pm 5$~mm at 1~mm steps about the best point, so the result is deterministic. The rotation is kept from the setup joints: the small clevis scores nearly every orientation equally in stereo, and a free 6-DoF search wandered by several degrees, whereas the position is pinned to a few millimetres (panel 2 of Fig.~\ref{fig:pipeline}). DR corrects the rotation afterwards.
+
+\subsection{Segmentation}\label{sec:mask}
+\textit{Segmentation} (stage 3) uses SAM~2 \cite{ravi2024sam2} (SAM~2.1, Hiera-S, image mode), which segments any object from a box or point prompt without training on surgical instruments. For each training frame, the clevis is rendered under ${}^{C}T_{B}^{(0)}$; the box around its silhouette, enlarged by 15\%, and the projected clevis centre as a positive point form the prompt. The calibration only tells SAM~2 which object to segment; the boundary comes from the image, so a prompt a few millimetres off still yields the full instrument (panel 3 of Fig.~\ref{fig:pipeline}). The resulting mask $S_i^{obs}$ covers the clevis and jaws and stops at the wrist. The masks are made once and stay fixed through the refinement; regenerating them from each new estimate instead lets errors in the estimate leak into the masks, and the two can drift together.
+
+\subsection{Refinement by Differentiable Rendering}\label{sec:dr}
+We use DR because it needs no training data, so a new instrument requires only its CAD model, and because it lets one calibration shared by all frames be optimized directly.
+
+\textit{Refinement} (stage 4). The refinement repeatedly renders the clevis where the current calibration places it in every training image, measures how far the renders miss the masks, and corrects the calibration to reduce the miss (Eq.~\ref{eq:dr}).
+\begin{equation}
+\begin{gathered}
+r_i(\xi) = \mathcal{R}\left(\delta T(\xi) \cdot {}^{C}T_{B}^{(0)} \cdot {}^{B}T_{E}(q_i)\right) \\
+\mathcal{L}(\xi) = \frac{1}{N}\sum_{i=1}^{N} \ell\left(r_i(\xi),\, S_i^{obs};\, V_i\right) \\
+{}^{C}T_{B}^{DR} = \delta T(\xi^{*}) \cdot {}^{C}T_{B}^{(0)}
+\end{gathered}
+\label{eq:dr}
+\end{equation}
+\noindent The first line places the clevis: the kinematics ${}^{B}T_{E}(q_i)$ put it relative to the PSM base, the current estimate, initially ${}^{C}T_{B}^{(0)}$, carries it into the camera, and a small correction $\delta T$ adjusts it. The renderer $\mathcal{R}$ draws the clevis mesh at that pose through $K$, giving the silhouette $r_i$ the camera would see if the corrected calibration were right. The correction is the only unknown: one rigid motion shared by all frames, set by $\xi = (\omega, \tau)$, a rotation $\omega$ about the tool's average position and a translation $\tau$, with $\xi = 0$ meaning no correction. The second line scores the fit: the per-frame loss $\ell$ compares $r_i$ with the mask $S_i^{obs}$ over the pixels allowed by the validity map $V_i$, adding the fraction of disagreeing pixels and one minus their IoU, and $\mathcal{L}$ averages it over the $N$ training frames, so the correction can only improve by fitting all views at once. The third line applies the best correction $\xi^{*}$ found by the optimizer to give ${}^{C}T_{B}^{DR}$. To make $\xi$ optimizable, PyTorch3D's soft silhouette renderer \cite{ravi2020} slightly blurs the silhouette edges so that $r_i$ changes smoothly with $\xi$; the masks are blurred the same way, and Adam steps $\xi$ toward a lower loss.
+
+\textit{Excluded regions.} The CAD model covers only the clevis, the rigid link between the pitch pin and the jaw pivot, but the masks also contain the jaws and may reach the yoke prongs and shaft, which would count as mismatches even under a correct calibration. The validity map $V_i$ excludes them: a wedge from the jaw pivot spanning the jaws' opening (darkened in panel 3 of Fig.~\ref{fig:pipeline}), a cylinder along the shaft, and two small regions over the yoke prongs, all anchored to the clevis pose under the current estimate, then projected, unioned, and slightly dilated.
+
+\textit{Passes and outlier rejection.} The fit runs four passes, each repeating Eq.~\ref{eq:dr} from the previous estimate with $\xi = 0$ and 240 Adam steps: 60 that only translate the clevis into overlap with the mask, then 180 that adjust rotation and translation together. Every pass fits the same stage-3 masks; only the validity maps are recomputed from the latest estimate, since they are anchored to the clevis pose (dashed arrow in Fig.~\ref{fig:pipeline}). After the last pass, a frame is dropped if its rendered-to-mask IoU over valid pixels is below 0.5 or more than 0.15 below the median, which usually indicates a bad mask or occlusion, and the correction is refit on the remaining frames.
+
+\textit{Health check.} Without a reference, the user still needs to know whether a calibration can be trusted. The run is flagged if the final mean valid-pixel IoU between renders and masks is below 0.85, if fewer than 70\% of the frames survive outlier rejection, or if the registration optimum lies on the edge of its grid. These checks use only the method's own inputs and outputs.
+
+Because one correction must explain every view, ambiguities a single silhouette cannot resolve, roll about the clevis's near-symmetric axis and depth along the line of sight, are reduced by the variety of poses: a roll error that fits one view misaligns the clevis in the others.
+
+% =====================================================================
+\section{Experimental Setup}\label{sec:setup}
+
+Experiments used a dVRK with a PSM holding a large needle driver (LND), a second arm (the ECM) holding the stereo endoscope, and a Master Tool Manipulator (MTM) to teleoperate the PSM. Processing ran on an NVIDIA RTX 4060 GPU. We recorded five independent captures, each repeating the full procedure: ChArUco calibration and rectification of the stereo endoscope, the marker-based routine of Section~\ref{sec:related} (the baseline), and three separate collections, 20 frames to build the reference calibration (Section~\ref{sec:gt}), 10 frames for its validation by hand segmentation (Section~\ref{sec:handseg}), and 25 frames for the markerless calibration. For each collection, the instrument was teleoperated through poses spread across the field of view, orientation, and depth, and a synchronized stereo pair and the kinematics were saved at each pose. Nothing was changed within a capture: the endoscope, setup joints, camera calibration, and instrument stayed the same, so its collections share the same true ${}^{C}T_{B}$. In each markerless set, frames 0--19 were used to fit the calibration and frames 20--24 were held out for evaluation.
+
+\subsection{Reference Calibration}\label{sec:gt}
+The reference calibration provides the ground truth against which both calibrations are scored; a user of the markerless method never performs this step. We first compute a marker-based calibration ${}^{C}T_{B}^{marker}$ with the procedure of Section~\ref{sec:related}. Its projected instrument showed a visible offset, so we correct it with the alignment tool in Fig.~\ref{fig:interface}. For each of the $N_{ref} = 20$ frames of a capture's reference set, the tool overlays the instrument projected under the current calibration on the rectified left image, and the operator adjusts a correction $\Delta T_i$ in the camera frame, made of translations along and rotations about the camera's $x$, $y$, and $z$ axes, until the overlay matches the image. The corrections are averaged arithmetically into the reference ${}^{C}T_{B}^{GT}$ (Eq.~\ref{eq:gt}), which is applied after the operator confirms it.
+\begin{equation}
+{}^{C}T_{B}^{GT} = \left(\frac{1}{N_{ref}}\sum_{i=1}^{N_{ref}}\Delta T_i\right) \cdot {}^{C}T_{B}^{marker}
+\label{eq:gt}
+\end{equation}
+
+% Crops of hand_eye_rodrigues_dataset.py's alignment window (screenshots in
+% figures/src), frame 10 of the 20-frame reference-alignment capture,
+% showing that frame's saved correction.
+\begin{figure}[t]
+\centering
+\includegraphics[page=8,width=\columnwidth]{\figpdf}
+\caption{Manual alignment interface used only to build the reference, shown on reference frame 10 with its saved correction. (a) Status and current correction $\Delta T_i$ (mm, deg). (b) Instrument projected under the corrected calibration onto the rectified left image: jaw blades (yellow), shaft-end ring, clevis line, and frame axes; the cyan and red dots can be dragged to translate the overlay. (c) Frame selector and slider range. (d) Translation along and (e) rotation about the camera's $x$, $y$, $z$ axes.}
+\label{fig:interface}
+\end{figure}
+
+\subsection{Independent Validation by Hand Segmentation}\label{sec:handseg}
+To check both the reference and the automatic masks against human judgment, an annotator outlined only the wrist clevis, from the pitch pin to the jaw pivot, on the ten validation frames of each capture, which were not used to build the reference, and on 10 evenly spaced of the 20 training frames. For the reference, the clevis CAD model from SurgRIPE \cite{surgripe} is rendered under ${}^{C}T_{B}^{GT}$ and compared with the drawn mask. For the automatic masks, the SAM~2 mask $S_i^{obs}$ of stage 3 is compared with the drawn mask, both over the whole image and over only the pixels that the DR loss uses. In both cases we report the IoU with the drawn mask, since the check compares a silhouette or mask directly against what the annotator saw.
+
+\subsection{Evaluation Metrics}\label{sec:metrics}
+For each frame, Eq.~\ref{eq:cam_pose} gives the clevis pose under the reference ${}^{C}T_{B}^{GT}$ (translation $t_{gt}$, rotation $R_{gt}$, rendered silhouette $S_{gt}$) and under the calibration being evaluated ($t_{est}$, $R_{est}$, $S_{est}$). The translation error $e_t$ (distance between clevis origins) and rotation error $e_R$ (angle between clevis orientations) measure how far a calibration misplaces the instrument in 3D (Eq.~\ref{eq:metrics}). The IoU, from 0 (disjoint) to 1 (identical), measures how well it places the instrument in the image, which is what overlays and image-based control rely on.
+\begin{equation}
+\begin{gathered}
+e_t = \lVert t_{est} - t_{gt} \rVert, \qquad
+e_R = \arccos\!\tfrac{\mathrm{tr}(R_{gt}^{\top}R_{est}) - 1}{2} \\
+\mathrm{IoU} = \frac{|S_{gt} \cap S_{est}|}{|S_{gt} \cup S_{est}|}
+\end{gathered}
+\label{eq:metrics}
+\end{equation}
+
+% =====================================================================
+\section{Results}\label{sec:results}
+All results are pooled over the five captures; figures show capture run1.3, whose errors are closest to the five-capture mean.
+
+\subsection{Reference Calibration Accuracy}\label{sec:ref_acc}
+Because both calibrations are scored against the reference, we first check it against human judgment. On the 50 validation frames (ten per capture), none used to build the reference, the clevis rendered under the reference overlapped the annotator's drawn clevis with a mean IoU of 0.656 $\pm$ 0.083 (Fig.~\ref{fig:ref_valid}). The clevis pose best fitting each drawn mask lies within 1.6~mm of the reference in the image plane on average; the larger difference along the line of sight (9.1~mm) mostly reflects how weakly a single drawn silhouette constrains depth. The reference therefore places the instrument where a person sees it in the image.
+
+% Rebuilt by make_paper_figures.py from run1.3/gt_segmentation_dataset with
+% gt_segmentation_eval.py's own functions (reproduces its logged IoU / errors).
+\begin{figure}[t]
+\centering
+\includegraphics[page=11,width=\columnwidth]{\figpdf}
+\caption{Reference-calibration validation, capture run1.3, validation frame 0 (IoU 0.737). (a) Reference silhouette vs.\ hand-drawn mask. (b) Outlines of the reference silhouette (red), the clevis pose best fitting the drawn mask (cyan), and the drawn mask (dashed green).}
+\label{fig:ref_valid}
+\end{figure}
+
+\subsection{Segmentation Accuracy}\label{sec:seg_acc}
+On 50 training frames (ten per capture), the SAM~2 masks were compared with the annotator's clevis outlines (Fig.~\ref{fig:mask_valid}). Over the whole image the mean IoU is 0.608 $\pm$ 0.093, because the masks also cover the jaws, which the annotator left out. The jaws are excluded from the DR loss, and over the pixels the loss uses, the mean IoU rises to 0.881 $\pm$ 0.078 (0.832 to 0.915 per capture). The automatic masks therefore agree well with human judgment where the refinement relies on them, without manual labelling. All 100 training frames received a mask from SAM~2.
+
+\begin{figure}[t]
+\centering
+\includegraphics[page=9,width=\columnwidth]{\figpdf}
+\caption{SAM~2 mask validation, capture run1.3, training frame 11 (IoU 0.679, DR-region IoU 0.901). (a) SAM~2 mask vs.\ hand-drawn mask; the darkened region is excluded from the DR loss. (b) Outlines of the SAM~2 mask (red), the clevis poses best fitting the SAM~2 (magenta) and drawn (cyan) masks, and the drawn mask (dashed green).}
+\label{fig:mask_valid}
+\end{figure}
+
+\subsection{Calibration Accuracy}\label{sec:accuracy}
+All five captures passed the health check of Section~\ref{sec:dr}: the final renders matched their masks with a mean valid-pixel IoU of 0.913 to 0.961, the registration optimum was inside its grid, and no frame was rejected as an outlier. The calibrations were then applied to the kinematics of the five held-out frames of each capture and scored against that capture's reference (Table~\ref{tab:accuracy}).
+
+\textit{Stages.} The setup-joint start placed the clevis $18.89 \pm 4.07$~mm from the reference with $5.24 \pm 2.85$~deg of rotation error (mean $\pm$ std over captures). The stereo-kinematic registration shifted it by 14 to 29~mm and reduced the translation error to $2.89 \pm 1.39$~mm, leaving the rotation unchanged by design. Differentiable rendering then reduced the translation error further, to $2.05 \pm 0.58$~mm, and was the most consistent stage across captures (1.30 to 3.04~mm), but it did not reduce the rotation error on average ($5.46 \pm 2.72$~deg): it improved the rotation on three captures and worsened it on two, most on run1.4, where it moved a nearly correct 1.5~deg start to 10.3~deg.
+
+\textit{Comparison with hand-eye.} In translation, the markerless calibration was more accurate than the marker-based one on four of five captures and on average ($2.05 \pm 0.58$ vs.\ $4.54 \pm 3.02$~mm), and far less variable: the marker-based error ranged from 0.39 to 9.25~mm. In rotation, the marker-based calibration was better on four of five captures ($2.40 \pm 1.76$ vs.\ $5.46 \pm 2.72$~deg). Both errors are nearly constant over a capture's held-out frames because each calibration is a single rigid transform, so they reflect a fixed offset from the reference rather than one that varies with pose. In the image, differentiable rendering overlapped the reference with a mean IoU of 0.694 $\pm$ 0.071 against 0.449 $\pm$ 0.201 for hand-eye, higher on four of five captures; the exception, run1.2, is the capture where the marker-based translation error was only 0.39~mm.
+
+\begin{table}[t]
+\caption{Held-out errors per capture (mean over its five held-out frames) and mean $\pm$ std over captures. $e_t$ in mm, $e_R$ in deg.}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{c|ccc|ccc}
+\hline
+ & \multicolumn{3}{c|}{\textbf{Hand-eye (marker)}} & \multicolumn{3}{c}{\textbf{Diff.\ rendering (ours)}} \\
+\textbf{Capture} & $e_t$ & $e_R$ & IoU & $e_t$ & $e_R$ & IoU \\
+\hline
+run1.1 & 2.79 & 4.00 & 0.537 & 1.30 & 4.60 & 0.745 \\
+run1.2 & 0.39 & 4.57 & 0.769 & 2.10 & 5.46 & 0.578 \\
+run1.3 & 6.22 & 0.27 & 0.292 & 2.08 & 5.12 & 0.728 \\
+run1.4 & 9.25 & 0.51 & 0.190 & 1.71 & 10.26 & 0.772 \\
+run1.5 & 4.06 & 2.64 & 0.457 & 3.04 & 1.85 & 0.649 \\
+\hline
+\multirow{2}{*}{Mean} & 4.54 & 2.40 & 0.449 & 2.05 & 5.46 & 0.694 \\
+ & $\pm$3.02 & $\pm$1.76 & $\pm$0.201 & $\pm$0.58 & $\pm$2.72 & $\pm$0.071 \\
+\hline
+\end{tabular}
+\label{tab:accuracy}
+\end{table}
+
+The two results are consistent (Fig.~\ref{fig:qualitative}). Where the marker-based calibration is off, its clevis is correctly oriented but shifted off the instrument in the image. Differentiable rendering was fitted to make the silhouettes match, so its clevis sits on the instrument, with its remaining error mainly in the direction a silhouette shows least: roll about the clevis's near-symmetric axis. Our method therefore gives the more accurate and more repeatable position and the better calibration for image-space uses such as overlays, while hand-eye is better in orientation, an advantage that may partly come from the reference being derived from the marker-based result.
+
+\begin{figure}[t]
+\centering
+\includegraphics[page=10,width=\columnwidth]{\figpdf}
+\caption{Capture run1.3, held-out frame 20: reference (green) vs.\ hand-eye (top, orange) and differentiable rendering (bottom, copper). Hand-eye is translated off the clevis; differentiable rendering overlaps it but is rotated about its long axis.}
+\label{fig:qualitative}
+\end{figure}
+
+\subsection{Runtime}\label{sec:runtime}
+On the RTX 4060, a full calibration from 20 frames took 52.3~s on average (50.4 to 55.7~s): 25.0~s for stereo matching and the registration grid search, 5.5~s for SAM~2 segmentation, and 21.8~s for the four rendering passes and the outlier check.
+
+% =====================================================================
+\section{Summary and Future Work}\label{sec:summary}
+
+We presented a markerless hand-eye calibration for the dVRK that estimates the camera-to-base transform from endoscope images of the instrument itself, using only its CAD model and the kinematics already recorded during operation. Starting from the setup-joint kinematics, it corrects their position by stereo-kinematic registration, segments the instrument with SAM~2, and refines one shared transform by differentiable rendering, all without a marker, a prior hand-eye calibration, or manual input. On held-out frames of five captures it halved the translation error of the marker-based baseline and was far more repeatable, with higher silhouette overlap on four of five captures, while its rotation error was larger. Its main advantage is convenience: hand-eye calibration needs a precisely printed and mounted marker and a dedicated motion routine that stops normal operation, whereas our method runs on ordinary teleoperated poses in about 52~s and can even be applied retrospectively to recorded sessions. The cost is an iterative GPU optimization rather than a closed-form solve, so hand-eye remains more direct for a one-off calibration with a prepared instrument, while the markerless method suits recalibration mid-session or after the endoscope or setup joints move.
+
+This work has three main limitations. First, the reference is a manual, single-view refinement of the marker-based result rather than an independent measurement such as optical tracking; averaging over frames reduces random alignment error but not a shared bias such as misjudged depth, and the reference may favour the marker-based method. Second, the rotation is the weak point: the registration keeps the setup-joint orientation, and differentiable rendering did not improve it reliably, since roll about the near-symmetric clevis is weakly observed even across views. The initialization also relies on the setup-joint kinematics being within a few centimetres and on usable stereo depth, which smoke, blood, or specular tissue may degrade, and the jaws in the masks must be excluded geometrically because their opening angle is not recorded. Third, both methods depend on the camera model and image quality, since errors in the intrinsics, especially focal length, pass directly into the calibration.
+
+Future work will address the roll ambiguity directly by adding the instrument shaft, whose long silhouette is currently excluded, the jaw angle, and RGB appearance, which is not symmetric under roll, to the loss, and by using the stereo depth inside the refinement rather than only for initialization. We will also strengthen the reference with stereo segmentations or external tracking and extend the method to other instruments and in-tissue scenes, toward online calibration that keeps itself up to date.
+
+% =====================================================================
+\section*{Supplementary Materials}
+\ph{Say: Code for this project is in attached repo}
+
+% =====================================================================
+\begin{thebibliography}{00}
+\bibitem{kazanzides2014} P. Kazanzides, Z. Chen, A. Deguet, G. S. Fischer, R. H. Taylor, and S. P. DiMaio, ``An open-source research kit for the da Vinci Surgical System,'' in Proc. IEEE ICRA, 2014, pp. 6434--6439.
+\bibitem{dvrkreg} jhu-dvrk, ``dvrk\_camera\_registration: Arm-camera registration experiments for the dVRK,'' GitHub repository. [Online]. Available: \url{https://github.com/jhu-dvrk/dvrk_camera_registration}
+\bibitem{tsai1989} R. Y. Tsai and R. K. Lenz, ``A new technique for fully autonomous and efficient 3D robotics hand/eye calibration,'' IEEE Trans. Robot. Autom., vol. 5, no. 3, pp. 345--358, 1989.
+\bibitem{horaud1995} R. Horaud and F. Dornaika, ``Hand-eye calibration,'' Int. J. Robot. Res., vol. 14, no. 3, pp. 195--210, 1995.
+\bibitem{roberti2020} A. Roberti, N. Piccinelli, D. Meli, R. Muradore, and P. Fiorini, ``Improving rigid 3-D calibration for robotic surgery,'' IEEE Trans. Med. Robot. Bionics, vol. 2, no. 4, pp. 569--573, 2020.
+\bibitem{ozguner2020} O. \"{O}zg\"{u}ner, T. Shkurti, S. Huang, R. Hao, R. Jackson, W. S. Newman, and M. C. \c{C}avu\c{s}o\u{g}lu, ``Camera-robot calibration for the da Vinci robotic surgery system,'' IEEE Trans. Autom. Sci. Eng., vol. 17, no. 4, pp. 2154--2161, 2020.
+\bibitem{pachtrachai2018} K. Pachtrachai, F. Vasconcelos, F. Chadebecq, M. Allan, S. Hailes, V. Pawar, and D. Stoyanov, ``Adjoint transformation algorithm for hand--eye calibration with applications in robotic assisted surgery,'' Ann. Biomed. Eng., vol. 46, no. 10, pp. 1606--1620, 2018.
+\bibitem{cui2025} Z. Cui, J. Cartucho, S. Giannarou, and F. Rodriguez y Baena, ``Caveats on the first-generation da Vinci Research Kit: Latent technical constraints and essential calibrations,'' IEEE Robot. Autom. Mag., vol. 32, no. 2, pp. 113--128, 2025.
+\bibitem{zhang2017} L. Zhang, M. Ye, P.-L. Chan, and G.-Z. Yang, ``Real-time surgical tool tracking and pose estimation using a hybrid cylindrical marker,'' Int. J. Comput. Assist. Radiol. Surg., vol. 12, no. 6, pp. 921--930, 2017.
+\bibitem{cartucho2021} J. Cartucho, C. Wang, B. Huang, D. S. Elson, A. Darzi, and S. Giannarou, ``An enhanced marker pattern that achieves improved accuracy in surgical tool tracking,'' Comput. Methods Biomech. Biomed. Eng.: Imaging Vis., vol. 10, no. 4, pp. 400--408, 2021.
+\bibitem{garrido2014} S. Garrido-Jurado, R. Mu\~noz-Salinas, F. J. Madrid-Cuevas, and M. J. Mar\'in-Jim\'enez, ``Automatic generation and detection of highly reliable fiducial markers under occlusion,'' Pattern Recognit., vol. 47, no. 6, pp. 2280--2292, 2014.
+\bibitem{surgripe} H. Xu \textit{et al.}, ``SurgRIPE challenge: Benchmark of surgical robot instrument pose estimation,'' Med. Image Anal., 2025, arXiv:2501.02990.
+\bibitem{hirschmuller2008} H. Hirschm\"uller, ``Stereo processing by semiglobal matching and mutual information,'' IEEE Trans. Pattern Anal. Mach. Intell., vol. 30, no. 2, pp. 328--341, 2008.
+\bibitem{ravi2024sam2} N. Ravi \textit{et al.}, ``SAM 2: Segment anything in images and videos,'' in Proc. ICLR, 2025, arXiv:2408.00714.
+\bibitem{ravi2020} N. Ravi \textit{et al.}, ``Accelerating 3D deep learning with PyTorch3D,'' arXiv:2007.08501, 2020.
+\end{thebibliography}
+
+\end{document}
